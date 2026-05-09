@@ -1,5 +1,8 @@
 # Agentic Design Group MVP Implementation Plan
 
+> [!IMPORTANT]
+> **Языковое требование:** Все комментарии в коде, docstrings и пояснения в коммитах должны быть строго на **русском языке**.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build the MVP of the Agentic Design Group using LangGraph, simulating a cross-functional IT team that collaboratively generates technical documentation.

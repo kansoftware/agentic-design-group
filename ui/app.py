@@ -1,0 +1,94 @@
+import streamlit as st
+import asyncio
+from core.state import ProjectState
+from graph.builder import build_graph
+
+# Настройка страницы Streamlit
+st.set_page_config(page_title="Agentic Design Group", layout="wide")
+
+# Инициализация графа (без чекпоинтера для MVP)
+graph = build_graph()
+
+st.title("🚀 Agentic Design Group MVP")
+st.markdown("""
+Это демонстрационная версия аналитического департамента, где группа агентов 
+(PM, Архитектор, UX и QA) совместно проектируют документацию вашего проекта.
+""")
+
+# Инициализация состояния сессии
+if "project_state" not in st.session_state:
+    st.session_state.project_state = ProjectState(
+        project_id="demo-project", 
+        title="Новый проект"
+    )
+
+# Боковая панель с информацией о проекте
+with st.sidebar:
+    st.header("Статус проекта")
+    st.info(f"Фаза: {st.session_state.project_state.current_phase}")
+    st.info(f"Раунд обсуждения: {st.session_state.project_state.clarification_round}")
+    st.metric("Использовано токенов", st.session_state.project_state.total_tokens_used)
+
+# Основной интерфейс ввода
+user_input = st.text_area("Опишите вашу идею или ответьте на вопросы агентов:", height=150)
+
+if st.button("Запустить итерацию обсуждения"):
+    if not user_input:
+        st.warning("Пожалуйста, введите описание проекта.")
+    else:
+        with st.spinner("Агенты обсуждают проект..."):
+            async def run_iteration():
+                # Подготовка начального состояния
+                current_state = st.session_state.project_state.model_dump()
+                # В MVP мы просто передаем ввод как новое сообщение в историю (упрощенно)
+                # В реальности здесь должна быть логика input_node
+                
+                # Запуск графа
+                result = await graph.ainvoke(current_state)
+                return result
+                
+            try:
+                # Выполнение асинхронного графа
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                result = loop.run_until_complete(run_iteration())
+                
+                # Обновление состояния в сессии
+                st.session_state.project_state = ProjectState(**result)
+                st.success("Обсуждение раунда завершено!")
+            except Exception as e:
+                st.error(f"Произошла ошибка при работе агентов: {e}")
+
+# Отображение результатов работы агентов
+col1, col2 = st.columns(2)
+
+with col1:
+    st.subheader("📋 Граф знаний (Документация)")
+    kg = st.session_state.project_state.knowledge_graph
+    
+    with st.expander("Бизнес-цели", expanded=True):
+        st.write(kg.business_goals.text or "Пусто")
+        
+    with st.expander("User Stories"):
+        st.write(kg.user_stories.items or "Список пуст")
+        
+    with st.expander("Технический стек"):
+        st.write(kg.technical_stack.text or "Не определено")
+
+with col2:
+    st.subheader("❓ Вопросы и решения")
+    
+    if st.session_state.project_state.open_questions:
+        st.write("**Открытые вопросы:**")
+        for q in st.session_state.project_state.open_questions:
+            if q.status == "waiting_user":
+                st.warning(f"{q.asked_by}: {q.question}")
+                
+    if st.session_state.project_state.decision_log:
+        st.write("**Лог решений:**")
+        for d in st.session_state.project_state.decision_log:
+            st.text(f"✅ {d.decision} (Согласовано: {', '.join(d.agreed_by)})")
+
+# Вкладка для отладки (Raw State)
+with st.expander("Просмотр полного состояния (JSON)"):
+    st.json(st.session_state.project_state.model_dump())

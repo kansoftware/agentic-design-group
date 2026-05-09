@@ -3,7 +3,7 @@ name = "agentic-design-group"
 version = "0.1.0"
 description = "Автоматизированный аналитический департамент"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = [
     "langchain-core>=0.3.0",
     "langgraph>=0.2.0",
@@ -16,3 +16,10 @@ dependencies = [
     "requests",
     "python-dotenv",
 ]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["agents", "core", "db", "graph", "mcp", "ui"]

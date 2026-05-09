@@ -1,0 +1,18 @@
+[project]
+name = "agentic-design-group"
+version = "0.1.0"
+description = "Автоматизированный аналитический департамент"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "langchain-core>=0.3.0",
+    "langgraph>=0.2.0",
+    "langchain-openai>=0.2.0",
+    "langchain-mcp-adapters>=0.1.0",
+    "pydantic>=2.0.0",
+    "psycopg[binary]>=3.0.0",
+    "langgraph-checkpoint-postgres",
+    "streamlit>=1.35.0",
+    "requests",
+    "python-dotenv",
+]

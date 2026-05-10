@@ -58,13 +58,32 @@ with st.sidebar:
             format_func=lambda x: project_options.get(x, "Выберите проект...")
         )
         
-        if st.button("📂 Загрузить"):
-            if selected_proj:
-                loaded_state = asyncio.run(load_project_state(selected_proj))
-                if loaded_state:
-                    st.session_state.project_state = loaded_state
-                    st.success("Проект загружен!")
-                    st.rerun()
+        if selected_proj:
+            col1, col2 = st.columns(2)
+            with col1:
+                if st.button("📂 Загрузить"):
+                    loaded_state = asyncio.run(load_project_state(selected_proj))
+                    if loaded_state:
+                        st.session_state.project_state = loaded_state
+                        st.success("Проект загружен!")
+                        st.rerun()
+            with col2:
+                with st.popover("🗑️ Удалить"):
+                    st.warning("Вы уверены, что хотите удалить этот проект? Это действие нельзя отменить.")
+                    if st.button("Да, удалить"):
+                        async def delete():
+                            from db.client import delete_project
+                            await delete_project(selected_proj)
+                        asyncio.run(delete())
+                        st.success("Проект удален!")
+                        # Сброс состояния после удаления
+                        import uuid
+                        from core.state import ProjectState
+                        st.session_state.project_state = ProjectState(
+                            project_id=str(uuid.uuid4()), 
+                            title="Новый проект"
+                        )
+                        st.rerun()
     except Exception as e:
         st.error(f"БД недоступна: {e}")
 

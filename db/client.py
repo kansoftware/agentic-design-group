@@ -88,3 +88,12 @@ async def load_project_state(project_id: str) -> ProjectState | None:
             if row:
                 return ProjectState.model_validate_json(row[0])
             return None
+
+async def delete_project(project_id: str):
+    """Удаление проекта из БД с очисткой связанных таблиц."""
+    async with await get_connection() as conn:
+        # Удаляем связанные записи явно (в дополнение к ON DELETE CASCADE)
+        await conn.execute("DELETE FROM messages WHERE project_id = %s", (project_id,))
+        await conn.execute("DELETE FROM project_snapshots WHERE project_id = %s", (project_id,))
+        await conn.execute("DELETE FROM projects WHERE id = %s", (project_id,))
+        await conn.commit()

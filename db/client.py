@@ -1,7 +1,9 @@
+import json
 import pathlib
 import psycopg
 from psycopg_pool import AsyncConnectionPool
 from core.config import Config
+from core.state import ProjectState
 
 # Путь к файлу схемы БД
 SCHEMA_PATH = pathlib.Path(__file__).parent / "schema.sql"
@@ -37,3 +39,53 @@ async def get_connection():
     """
     pool = await get_pool()
     return pool.connection()
+
+async def save_project_state(state: ProjectState):
+    """Сохранение состояния проекта в БД."""
+    async with await get_connection() as conn:
+        # Обновляем проект
+        await conn.execute(
+            """
+            INSERT INTO projects (id, title, status)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (id) DO UPDATE 
+            SET title = EXCLUDED.title, status = EXCLUDED.status, updated_at = NOW()
+            """,
+            (state.project_id, state.title, state.current_phase)
+        )
+        
+        # Сохраняем снапшот
+        state_json = state.model_dump_json(exclude={"messages", "agent_outputs"})
+        await conn.execute(
+            """
+            INSERT INTO project_snapshots (project_id, round, state_json)
+            VALUES (%s, %s, %s)
+            """,
+            (state.project_id, state.clarification_round, state_json)
+        )
+        await conn.commit()
+
+async def get_all_projects() -> list[dict]:
+    """Получение списка всех проектов."""
+    async with await get_connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT id, title, status, updated_at FROM projects ORDER BY updated_at DESC")
+            rows = await cur.fetchall()
+            return [{"id": str(r[0]), "title": r[1], "status": r[2], "updated_at": r[3]} for r in rows]
+
+async def load_project_state(project_id: str) -> ProjectState | None:
+    """Загрузка последнего состояния проекта."""
+    async with await get_connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT state_json FROM project_snapshots 
+                WHERE project_id = %s 
+                ORDER BY round DESC, created_at DESC LIMIT 1
+                """,
+                (project_id,)
+            )
+            row = await cur.fetchone()
+            if row:
+                return ProjectState.model_validate_json(row[0])
+            return None

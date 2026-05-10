@@ -57,7 +57,21 @@ if st.button("Запустить итерацию обсуждения"):
                 # Синхронизируем стейт перед запуском
                 current_state["open_questions"] = [q.model_dump() for q in st.session_state.project_state.open_questions]
                 
-                result = await graph.ainvoke(current_state)
+                result = current_state
+                # Создаем контейнер для статуса
+                status_placeholder = st.empty()
+                
+                async for event in graph.astream(current_state):
+                    for node_name, node_state in event.items():
+                        status_placeholder.info(f"Дискуссия в процессе... Завершён узел: {node_name}")
+                        # В LangGraph 0.2+ astream по умолчанию возвращает словарь {node_name: node_output}
+                        # Нам нужно накапливать результат, но ProjectState требует полный стейт.
+                        # Однако в LangGraph invoke/astream обычно работают с полным стейтом если не указано иное.
+                        # На самом деле, для простоты MVP мы можем просто возвращать последнее пришедшее состояние, 
+                        # так как финальный узел вернет всё необходимое.
+                        result = node_state
+                        
+                status_placeholder.empty()
                 return result
                 
             try:

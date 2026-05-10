@@ -19,6 +19,9 @@ class AppConfig(BaseSettings):
     # Инфраструктура
     POSTGRES_URL: str = "postgresql://user:pass@localhost:5432/agentic_design"
     EMBEDDING_SERVICE_URL: str = "http://localhost:8002/embed"
+    
+    # Задержки
+    LLM_DELAY: float = 5.0
 
     @field_validator("OPENROUTER_API_KEY", mode="before")
     @classmethod

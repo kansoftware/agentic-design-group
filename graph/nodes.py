@@ -7,6 +7,10 @@ from core.state import ProjectState, AgentOutput, AgentRole
 from agents.prompts import AGENT_PROMPTS, SYNTHESIS_SCHEMA
 from agents.llm import get_llm
 from langgraph.types import Send
+from core.config import Config
+
+# Глобальный замок для последовательных запросов к LLM (защита от Rate Limit)
+llm_lock = asyncio.Lock()
 
 # Настройка логирования
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -17,16 +21,22 @@ logger = logging.getLogger(__name__)
 async def invoke_llm_with_retry(llm, messages, max_retries=3, delay=2):
     """
     Вызов LLM с механизмом повторных попыток при ошибках API.
+    Запросы выполняются последовательно через llm_lock.
     """
-    for attempt in range(max_retries):
-        try:
-            return await llm.ainvoke(messages)
-        except Exception as e:
-            if attempt == max_retries - 1:
-                raise e
-            logger.warning(f"Ошибка при вызове LLM (попытка {attempt + 1}): {e}. Повтор через {delay} сек...")
-            await asyncio.sleep(delay)
-            delay *= 2 # Экспоненциальная задержка
+    async with llm_lock:
+        for attempt in range(max_retries):
+            try:
+                response = await llm.ainvoke(messages)
+                # Тайм-аут после успешного получения ответа
+                if Config.LLM_DELAY > 0:
+                    await asyncio.sleep(Config.LLM_DELAY)
+                return response
+            except Exception as e:
+                if attempt == max_retries - 1:
+                    raise e
+                logger.warning(f"Ошибка при вызове LLM (попытка {attempt + 1}): {e}. Повтор через {delay} сек...")
+                await asyncio.sleep(delay)
+                delay *= 2 # Экспоненциальная задержка
 
 def fan_out_router(state: ProjectState) -> list[Send]:
     """

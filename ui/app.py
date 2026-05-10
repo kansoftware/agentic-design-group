@@ -1,5 +1,6 @@
 import streamlit as st
 import asyncio
+import uuid
 from core.state import ProjectState
 from graph.builder import build_graph
 from db.client import save_project_state, get_all_projects, load_project_state
@@ -19,7 +20,7 @@ st.markdown("""
 # Инициализация состояния сессии
 if "project_state" not in st.session_state:
     st.session_state.project_state = ProjectState(
-        project_id="demo-project", 
+        project_id=str(uuid.uuid4()), 
         title="Новый проект"
     )
 
@@ -32,6 +33,11 @@ with st.sidebar:
     
     st.divider()
     st.header("Управление проектом")
+    
+    # Редактирование названия проекта
+    new_title = st.text_input("Название проекта", value=st.session_state.project_state.title)
+    if new_title != st.session_state.project_state.title:
+        st.session_state.project_state.title = new_title
     
     if st.button("💾 Сохранить в БД"):
         async def save():
@@ -89,20 +95,29 @@ if st.button("Запустить итерацию обсуждения"):
                 
                 # Синхронизируем стейт перед запуском
                 current_state["open_questions"] = [q.model_dump() for q in st.session_state.project_state.open_questions]
+                current_state["title"] = st.session_state.project_state.title # Синхронизируем заголовок
+                
+                # Автосохранение состояния с вводом пользователя
+                await save_project_state(ProjectState(**current_state))
                 
                 result = current_state
                 # Создаем контейнер для статуса
                 status_placeholder = st.empty()
                 
-                async for event in graph.astream(current_state):
+                async for event in graph.astream(current_state, stream_mode="updates"):
                     for node_name, node_state in event.items():
+                        if node_name.startswith("__"):
+                            continue
                         status_placeholder.info(f"Дискуссия в процессе... Завершён узел: {node_name}")
-                        # В LangGraph 0.2+ astream по умолчанию возвращает словарь {node_name: node_output}
-                        # Нам нужно накапливать результат, но ProjectState требует полный стейт.
-                        # Однако в LangGraph invoke/astream обычно работают с полным стейтом если не указано иное.
-                        # На самом деле, для простоты MVP мы можем просто возвращать последнее пришедшее состояние, 
-                        # так как финальный узел вернет всё необходимое.
-                        result = node_state
+                        if isinstance(node_state, dict):
+                            result.update(node_state)
+                
+                # Фикс для редьюсера: если в результате agent_outputs оказался None, заменяем на []
+                if result.get("agent_outputs") is None:
+                    result["agent_outputs"] = []
+                
+                # Автосохранение финального состояния раунда
+                await save_project_state(ProjectState(**result))
                         
                 status_placeholder.empty()
                 return result

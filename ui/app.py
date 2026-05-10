@@ -155,34 +155,53 @@ if st.button("Запустить итерацию обсуждения"):
                 st.expander("Детали ошибки").code(traceback.format_exc())
 
 # Отображение результатов работы агентов
-col1, col2 = st.columns(2)
-
-with col1:
-    st.subheader("📋 Граф знаний (Документация)")
-    kg = st.session_state.project_state.knowledge_graph
+if st.session_state.project_state.current_phase == "completed":
+    st.header("🎉 Проект завершен!")
     
-    with st.expander("Бизнес-цели", expanded=True):
-        st.write(kg.business_goals.text or "Пусто")
+    docs = st.session_state.project_state.generated_docs
+    if docs and "PRD.md" in docs:
+        prd_content = docs["PRD.md"]
+        st.download_button(
+            label="⬇️ Скачать Итоговое ТЗ (Markdown)",
+            data=prd_content,
+            file_name=f"PRD_{st.session_state.project_state.title}.md",
+            mime="text/markdown"
+        )
         
-    with st.expander("User Stories"):
-        st.write(kg.user_stories.items or "Список пуст")
-        
-    with st.expander("Технический стек"):
-        st.write(kg.technical_stack.text or "Не определено")
+        st.divider()
+        st.subheader("Предпросмотр документа")
+        st.markdown(prd_content)
+    else:
+        st.info("Итоговый документ формируется или отсутствует.")
+else:
+    col1, col2 = st.columns(2)
 
-with col2:
-    st.subheader("❓ Вопросы и решения")
-    
-    if st.session_state.project_state.open_questions:
-        st.write("**Открытые вопросы:**")
-        for q in st.session_state.project_state.open_questions:
-            if q.status == "waiting_user":
-                st.warning(f"{q.asked_by}: {q.question}")
-                
-    if st.session_state.project_state.decision_log:
-        st.write("**Лог решений:**")
-        for d in st.session_state.project_state.decision_log:
-            st.text(f"✅ {d.decision} (Согласовано: {', '.join(d.agreed_by)})")
+    with col1:
+        st.subheader("📋 Граф знаний (Документация)")
+        kg = st.session_state.project_state.knowledge_graph
+        
+        with st.expander("Бизнес-цели", expanded=True):
+            st.write(kg.business_goals.text or "Пусто")
+            
+        with st.expander("User Stories"):
+            st.write(kg.user_stories.items or "Список пуст")
+            
+        with st.expander("Технический стек"):
+            st.write(kg.technical_stack.text or "Не определено")
+
+    with col2:
+        st.subheader("❓ Вопросы и решения")
+        
+        if st.session_state.project_state.open_questions:
+            st.write("**Открытые вопросы:**")
+            for q in st.session_state.project_state.open_questions:
+                if q.status == "waiting_user":
+                    st.warning(f"{q.asked_by}: {q.question}")
+                    
+        if st.session_state.project_state.decision_log:
+            st.write("**Лог решений:**")
+            for d in st.session_state.project_state.decision_log:
+                st.text(f"✅ {d.decision} (Согласовано: {', '.join(d.agreed_by)})")
 
 # Вкладка для отладки (Raw State)
 with st.expander("Просмотр полного состояния (JSON)"):

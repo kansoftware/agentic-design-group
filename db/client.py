@@ -1,4 +1,5 @@
 import pathlib
+import asyncio
 import psycopg
 from psycopg_pool import AsyncConnectionPool
 from core.config import Config
@@ -9,13 +10,41 @@ SCHEMA_PATH = pathlib.Path(__file__).parent / "schema.sql"
 
 # Пул соединений (инициализируется при необходимости)
 _pool: AsyncConnectionPool | None = None
+_current_loop: asyncio.AbstractEventLoop | None = None
 
 async def get_pool():
     """Получение или создание пула соединений."""
-    global _pool
-    if _pool is None:
-        _pool = AsyncConnectionPool(conninfo=Config.POSTGRES_URL, open=False)
-        await _pool.open()
+    global _pool, _current_loop
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # Если цикла нет (вне асинхронного контекста), пул не создаем
+        return None
+    
+    # Пересоздаем пул, если он не инициализирован или привязан к другому циклу событий
+    if _pool is None or _current_loop != loop:
+        if _pool is not None:
+            # Не пытаемся закрывать пул из другого цикла событий, это приведет к ошибке.
+            # Старый пул останется "висеть" в памяти до завершения процесса, 
+            # но это меньшее зло, чем краш приложения.
+            pass
+        
+        try:
+            _pool = AsyncConnectionPool(
+                conninfo=Config.POSTGRES_URL, 
+                min_size=0, 
+                max_size=10,
+                open=False,
+                timeout=10.0
+            )
+            await _pool.open()
+            _current_loop = loop
+            print(f"Пул соединений инициализирован для loop {id(loop)}")
+        except Exception as e:
+            print(f"Ошибка при открытии пула соединений: {e}")
+            _pool = None
+            raise e
+        
     return _pool
 
 async def setup_database():
@@ -37,6 +66,9 @@ async def get_connection():
     Получение асинхронного соединения из пула.
     """
     pool = await get_pool()
+    if pool is None:
+        # Fallback на прямое подключение, если пула нет
+        return await psycopg.AsyncConnection.connect(Config.POSTGRES_URL)
     return pool.connection()
 
 async def save_project_state(state: ProjectState):

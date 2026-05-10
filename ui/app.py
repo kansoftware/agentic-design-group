@@ -51,6 +51,7 @@ with st.sidebar:
     # Загрузка проектов
     try:
         projects = asyncio.run(get_all_projects())
+        st.sidebar.write(f"Найдено проектов: {len(projects)}") 
         project_options = {p['id']: f"{p['title']} ({p['status']})" for p in projects}
         selected_proj = st.selectbox(
             "Загрузить проект", 

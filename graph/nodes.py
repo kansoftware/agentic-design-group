@@ -10,9 +10,6 @@ from agents.llm import get_llm
 from langgraph.types import Send
 from core.config import Config
 
-# Глобальный замок для последовательных запросов к LLM (защита от Rate Limit)
-llm_lock = asyncio.Lock()
-
 # Настройка логирования
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -22,22 +19,20 @@ logger = logging.getLogger(__name__)
 async def invoke_llm_with_retry(llm, messages, max_retries=3, delay=2):
     """
     Вызов LLM с механизмом повторных попыток при ошибках API.
-    Запросы выполняются последовательно через llm_lock.
     """
-    async with llm_lock:
-        for attempt in range(max_retries):
-            try:
-                response = await llm.ainvoke(messages)
-                # Тайм-аут после успешного получения ответа
-                if Config.LLM_DELAY > 0:
-                    await asyncio.sleep(Config.LLM_DELAY)
-                return response
-            except Exception as e:
-                if attempt == max_retries - 1:
-                    raise e
-                logger.warning(f"Ошибка при вызове LLM (попытка {attempt + 1}): {e}. Повтор через {delay} сек...")
-                await asyncio.sleep(delay)
-                delay *= 2 # Экспоненциальная задержка
+    for attempt in range(max_retries):
+        try:
+            response = await llm.ainvoke(messages)
+            # Тайм-аут после успешного получения ответа
+            if Config.LLM_DELAY > 0:
+                await asyncio.sleep(Config.LLM_DELAY)
+            return response
+        except Exception as e:
+            if attempt == max_retries - 1:
+                raise e
+            logger.warning(f"Ошибка при вызове LLM (попытка {attempt + 1}): {e}. Повтор через {delay} сек...")
+            await asyncio.sleep(delay)
+            delay *= 2 # Экспоненциальная задержка
 
 async def fix_json_with_llm(llm, raw_content: str, error_message: str) -> str:
     """
@@ -155,25 +150,34 @@ def make_agent_node(role: AgentRole):
             logger.error(f"Ошибка: {e}")
             logger.debug(f"Сырой контент от LLM:\n{raw_content}")
             
-            # Попытка исправить с помощью LLM
-            fixed_json_str = await fix_json_with_llm(llm, raw_content, str(e))
-            try:
-                data = json.loads(fixed_json_str)
-                output = AgentOutput.model_validate(data)
-                output.role = role # Гарантируем корректность роли
-                logger.info(f"JSON для агента {role} успешно исправлен.")
-            except Exception as fix_e:
-                logger.error(f"!!! Не удалось исправить JSON агента {role} !!!")
-                logger.error(f"Ошибка повторного парсинга: {fix_e}")
-                
-                # Возвращаем пустой объект в случае ошибки парсинга для MVP
+            # Попытка исправить с помощью LLM (только если это не системная ошибка API)
+            if "Ошибка API" in raw_content:
                 output = AgentOutput(
                     role=role, 
-                    analysis=f"Ошибка парсинга: {e}", 
+                    analysis=f"Системная ошибка API: {e}", 
                     proposed_knowledge_updates={}, 
                     new_questions=[], 
-                    concerns=[f"Ошибка JSON или API: {e}"]
+                    concerns=[f"API Error: {e}"]
                 )
+            else:
+                fixed_json_str = await fix_json_with_llm(llm, raw_content, str(e))
+                try:
+                    data = json.loads(fixed_json_str)
+                    output = AgentOutput.model_validate(data)
+                    output.role = role # Гарантируем корректность роли
+                    logger.info(f"JSON для агента {role} успешно исправлен.")
+                except Exception as fix_e:
+                    logger.error(f"!!! Не удалось исправить JSON агента {role} !!!")
+                    logger.error(f"Ошибка повторного парсинга: {fix_e}")
+                    
+                    # Возвращаем пустой объект в случае ошибки парсинга для MVP
+                    output = AgentOutput(
+                        role=role, 
+                        analysis=f"Ошибка парсинга: {e}", 
+                        proposed_knowledge_updates={}, 
+                        new_questions=[], 
+                        concerns=[f"Ошибка JSON или API: {e}"]
+                    )
             
         return {
             "agent_outputs": [output], # В LangGraph списки объединяются через reducer
@@ -245,7 +249,10 @@ async def synthesize_node(state: ProjectState) -> dict:
         logger.error(f"Ошибка в узле синтеза: {e}")
         logger.debug(f"Сырой контент от LLM:\n{raw_content}")
         
-        # Попытка исправить с помощью LLM
+        # Попытка исправить с помощью LLM (только если это не системная ошибка API)
+        if "Ошибка API" in raw_content:
+            return {"agent_outputs": None}
+            
         fixed_json_str = await fix_json_with_llm(llm, raw_content, str(e))
         try:
             updates = json.loads(fixed_json_str)
@@ -301,7 +308,7 @@ async def doc_gen_node(state: ProjectState) -> dict:
     docs_dir = pathlib.Path("docs/generated")
     docs_dir.mkdir(parents=True, exist_ok=True)
     
-    llm = get_llm(is_pm=True, max_tokens=8192)
+    llm = get_llm(is_pm=True, max_tokens=Config.LLM_FINAL_MAX_TOKENS)
     
     prompt = DOC_GEN_PROMPT.format(
         knowledge_graph=state.knowledge_graph.model_dump_json(indent=2)

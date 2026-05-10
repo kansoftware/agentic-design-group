@@ -21,7 +21,11 @@ class AppConfig(BaseSettings):
     EMBEDDING_SERVICE_URL: str = "http://localhost:8002/embed"
     
     # Задержки
-    LLM_DELAY: float = 5.0
+    LLM_DELAY: float = Field(default=5.0, description="Задержка между запросами к LLM")
+
+    # Лимиты токенов
+    LLM_DEFAULT_MAX_TOKENS: int = Field(default=8192, description="Лимит токенов для обычных запросов")
+    LLM_FINAL_MAX_TOKENS: int = Field(default=16384, description="Лимит токенов для генерации финального ТЗ")
 
     @field_validator("OPENROUTER_API_KEY", mode="before")
     @classmethod

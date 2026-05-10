@@ -76,6 +76,22 @@
 streamlit run ui/app.py
 ```
 
+## ⚙️ Конфигурация (.env)
+
+Система настраивается через переменные окружения в файле `.env`. Ниже приведен список всех поддерживаемых параметров:
+
+| Параметр | Описание | Значение по умолчанию |
+| :--- | :--- | :--- |
+| `OPENROUTER_API_KEY` | API ключ для доступа к моделям через OpenRouter | (обязательно) |
+| `DEFAULT_LLM_MODEL` | Модель для обычных агентов (Flash) | `google/gemini-3-flash-preview` |
+| `PM_LLM_MODEL` | Модель для Product Manager (Pro) | `google/gemini-3.1-pro-preview` |
+| `POSTGRES_URL` | Строка подключения к PostgreSQL | `postgresql://user:pass@localhost:5432/agentic_design` |
+| `EMBEDDING_SERVICE_URL` | URL внешнего сервиса генерации эмбеддингов | `http://localhost:8002/embed` |
+| `LLM_DELAY` | Задержка в секундах между запросами (Rate Limit protection) | `5.0` |
+| `LLM_DEFAULT_MAX_TOKENS` | Лимит выходных токенов для аналитических агентов | `8192` |
+| `LLM_FINAL_MAX_TOKENS` | Лимит выходных токенов для финального ТЗ | `16384` |
+
+
 ## 🛠 Разработка и контроль качества
 
 Для поддержания стабильности проекта обязательно выполнение проверок после внесения изменений:

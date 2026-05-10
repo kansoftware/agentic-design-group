@@ -237,12 +237,30 @@ async def doc_gen_node(state: ProjectState) -> dict:
     """
     Узел генерации финальной документации.
     """
+    from agents.prompts import DOC_GEN_PROMPT
+    
     # Создаем директорию
     docs_dir = pathlib.Path("docs/generated")
     docs_dir.mkdir(parents=True, exist_ok=True)
     
+    llm = get_llm(is_pm=True)
+    
+    prompt = DOC_GEN_PROMPT.format(
+        knowledge_graph=state.knowledge_graph.model_dump_json(indent=2)
+    )
+    
+    try:
+        response = await invoke_llm_with_retry(llm, [
+            SystemMessage(content=prompt),
+            HumanMessage(content="Сгенерируй финальное ТЗ.")
+        ])
+        markdown_content = response.content.strip()
+    except Exception as e:
+        logger.error(f"Ошибка при генерации ТЗ: {e}")
+        markdown_content = f"# Итоговое ТЗ\n\nОшибка генерации через LLM: {e}\n\n" + state.knowledge_graph.model_dump_json(indent=2)
+    
     docs = {
-        "PRD.md": "# Итоговое ТЗ\n\nПроект успешно спроектирован агентами.\n\n" + state.knowledge_graph.model_dump_json(indent=2)
+        "PRD.md": markdown_content
     }
     
     # Сохраняем на диск

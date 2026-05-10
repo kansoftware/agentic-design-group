@@ -1,4 +1,5 @@
 import json
+import pathlib
 import asyncio
 import logging
 from langchain_core.messages import SystemMessage, HumanMessage
@@ -226,10 +227,20 @@ async def doc_gen_node(state: ProjectState) -> dict:
     """
     Узел генерации финальной документации.
     """
-    # В MVP просто создаем заглушку файла
+    # Создаем директорию
+    docs_dir = pathlib.Path("docs/generated")
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    
+    docs = {
+        "PRD.md": "# Итоговое ТЗ\n\nПроект успешно спроектирован агентами.\n\n" + state.knowledge_graph.model_dump_json(indent=2)
+    }
+    
+    # Сохраняем на диск
+    for name, content in docs.items():
+        (docs_dir / name).write_text(content, encoding="utf-8")
+        logger.info(f"Документация сохранена: {docs_dir / name}")
+
     return {
         "current_phase": "completed",
-        "generated_docs": {
-            "PRD.md": "# Итоговое ТЗ\n\nПроект успешно спроектирован агентами."
-        }
+        "generated_docs": docs
     }

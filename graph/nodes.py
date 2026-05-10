@@ -73,8 +73,9 @@ def make_agent_node(role: AgentRole):
         ) if other_outputs else "Первый агент в этом раунде."
         
         # Формируем системный промпт
+        state_dict = state.model_dump(exclude={"messages", "agent_outputs"})
         system_prompt = AGENT_PROMPTS[role].format(
-            state_json=state.model_dump_json(indent=2),
+            state_json=json.dumps(state_dict, ensure_ascii=False, indent=2),
             other_agents_context=other_context
         )
         

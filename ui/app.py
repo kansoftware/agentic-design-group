@@ -40,24 +40,38 @@ if st.button("Запустить итерацию обсуждения"):
             async def run_iteration():
                 # Подготовка начального состояния
                 current_state = st.session_state.project_state.model_dump()
-                # В MVP мы просто передаем ввод как новое сообщение в историю (упрощенно)
-                # В реальности здесь должна быть логика input_node
+                
+                # Добавляем ввод пользователя в историю сообщений
+                from langchain_core.messages import HumanMessage
+                if "messages" not in current_state:
+                    current_state["messages"] = []
+                current_state["messages"].append(HumanMessage(content=user_input))
                 
                 # Запуск графа
+                # Если в стейте есть вопросы, помечаем их как отвеченные (упрощенно для MVP)
+                for q in st.session_state.project_state.open_questions:
+                    if q.status == "waiting_user":
+                        q.status = "answered"
+                        q.user_answer = user_input
+                
+                # Синхронизируем стейт перед запуском
+                current_state["open_questions"] = [q.model_dump() for q in st.session_state.project_state.open_questions]
+                
                 result = await graph.ainvoke(current_state)
                 return result
                 
             try:
-                # Выполнение асинхронного графа
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                result = loop.run_until_complete(run_iteration())
+                # Безопасный запуск асинхронного кода в Streamlit
+                result = asyncio.run(run_iteration())
                 
                 # Обновление состояния в сессии
                 st.session_state.project_state = ProjectState(**result)
                 st.success("Обсуждение раунда завершено!")
+                st.rerun() # Перезапуск для обновления интерфейса
             except Exception as e:
                 st.error(f"Произошла ошибка при работе агентов: {e}")
+                import traceback
+                st.expander("Детали ошибки").code(traceback.format_exc())
 
 # Отображение результатов работы агентов
 col1, col2 = st.columns(2)

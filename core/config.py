@@ -1,17 +1,38 @@
-import os
-from dotenv import load_dotenv
+from typing import Any
+from pydantic import Field, field_validator, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# Загрузка переменных окружения из .env файла
-load_dotenv()
+class AppConfig(BaseSettings):
+    """Конфигурация приложения с использованием pydantic-settings."""
+    model_config = SettingsConfigDict(
+        env_file=".env", 
+        env_file_encoding="utf-8",
+        extra="ignore"
+    )
 
-class Config:
-    """Конфигурация приложения."""
-    OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
-    # Модель по умолчанию (Gemini 3 Flash)
-    DEFAULT_LLM_MODEL = os.getenv("DEFAULT_LLM_MODEL", "google/gemini-3-flash-preview")
-    # Модель для PM (Gemini 3.1 Pro)
-    PM_LLM_MODEL = os.getenv("PM_LLM_MODEL", "google/gemini-3.1-pro-preview")
-    # URL для подключения к базе данных PostgreSQL
-    POSTGRES_URL = os.getenv("POSTGRES_URL", "postgresql://user:pass@localhost:5432/agentic_design")
-    # URL сервиса для генерации эмбеддингов
-    EMBEDDING_SERVICE_URL = os.getenv("EMBEDDING_SERVICE_URL", "http://192.168.2.3:8002/embed")
+    OPENROUTER_API_KEY: SecretStr = Field(default=SecretStr(""), description="API ключ для OpenRouter")
+    
+    # Модели
+    DEFAULT_LLM_MODEL: str = "google/gemini-3-flash-preview"
+    PM_LLM_MODEL: str = "google/gemini-3.1-pro-preview"
+    
+    # Инфраструктура
+    POSTGRES_URL: str = "postgresql://user:pass@localhost:5432/agentic_design"
+    EMBEDDING_SERVICE_URL: str = "http://localhost:8002/embed"
+
+    @field_validator("OPENROUTER_API_KEY", mode="before")
+    @classmethod
+    def validate_api_key(cls, v: Any) -> Any:
+        if isinstance(v, SecretStr):
+            val = v.get_secret_value()
+        elif isinstance(v, str):
+            val = v
+        else:
+            val = str(v)
+            
+        if not val or val == "your_api_key_here":
+            raise ValueError("OPENROUTER_API_KEY must be set in .env file")
+        return v
+
+# Инстанс конфигурации для использования в проекте
+Config = AppConfig()

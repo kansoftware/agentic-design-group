@@ -2,6 +2,43 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field
 from langgraph.graph.message import add_messages
 
+def replace_list(left: list, right: list) -> list:
+    """Редьюсер для замены списка (если пришел не пустой) или конкатенации."""
+    # Если right - это именно список с элементами, мы можем решить, заменять или добавлять.
+    # Но в LangGraph для "сброса" нам нужно, чтобы узел мог вернуть что-то, что затрет старое.
+    # По умолчанию мы будем объединять, но если пришел специальный сигнал или пустой список от узла синтеза - 
+    # подождите, стандартный паттерн для сброса - это либо возвращать новое состояние целиком (если не используется Annotated),
+    # либо иметь редьюсер, который умеет обрабатывать 'None' или специфические флаги.
+    
+    # Упростим: если пришедший список начинается с None (условный хак) или мы просто хотим заменять 
+    # всё, что пришло от параллельных узлов.
+    # На самом деле, для agent_outputs нам нужно накопление от параллельных узлов, 
+    # но ПОСЛЕ синтеза нам нужно его очистить.
+    
+    # Правильный подход для LangGraph: 
+    # Если мы хотим накопления - оставляем add. 
+    # Если хотим очистки - узел синтеза должен иметь доступ к удалению.
+    # Но в LangGraph редьюсер `add` всегда добавляет.
+    
+    # Используем логику: если в right пришел пустой список, и это вызов от узла синтеза (который хочет сбросить),
+    # то это не сработает с `add`.
+    
+    # Давайте сделаем так: если right - это список, мы его возвращаем (заменяем). 
+    # А для ПАРАЛЛЕЛЬНЫХ узлов мы будем возвращать по одному элементу, и нам нужно их копить.
+    # Это противоречие. 
+    
+    # Решение: параллельные узлы возвращают [output], а узел синтеза возвращает []. 
+    # Тогда редьюсер должен понимать: если пришло несколько списков в одной транзакции (fan-in), их надо сложить.
+    # Если пришел один пустой список - возможно это сброс.
+    
+    # На самом деле, самый надежный способ сброса в LangGraph с редьюсерами - 
+    # это возвращать весь стейт без Annotated поля, но это некрасиво.
+    
+    # Сделаем редьюсер, который объединяет, но если пришло ПУСТОЕ значение (специальный маркер), то сбрасывает.
+    if right is None:
+        return []
+    return left + right
+
 # --- Атомарные типы данных ---
 
 # Статусы блоков документации
@@ -14,7 +51,7 @@ AgentRole = Literal["PM", "ARCHITECT", "UX", "QA"]
 class ContentBlock(BaseModel):
     """Базовый блок контента документации."""
     text: str = ""
-    items: list[dict] = Field(default_factory=list) # Для списков (user stories, endpoints)
+    items: list[dict | str] = Field(default_factory=list) # Для списков (user stories, endpoints)
     status: BlockStatus = "draft"
     last_edited_by: AgentRole | None = None
     version: int = 1
@@ -70,7 +107,7 @@ class ProjectState(BaseModel):
     decision_log: list[DecisionLogEntry] = Field(default_factory=list)
     
     # Буферы для работы графа
-    agent_outputs: list[AgentOutput] = Field(default_factory=list)
+    agent_outputs: Annotated[list[AgentOutput], replace_list] = Field(default_factory=list)
     # История сообщений для LangChain
     messages: Annotated[list, add_messages] = Field(default_factory=list)
     

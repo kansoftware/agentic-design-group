@@ -1,11 +1,31 @@
 import json
+import asyncio
+import logging
 from langchain_core.messages import SystemMessage, HumanMessage
 from core.state import ProjectState, AgentOutput, AgentRole
-from agents.prompts import AGENT_PROMPTS
+from agents.prompts import AGENT_PROMPTS, SYNTHESIS_SCHEMA
 from agents.llm import get_llm
 from langgraph.types import Send
 
+# Настройка логирования
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
 # --- Вспомогательные функции ---
+
+async def invoke_llm_with_retry(llm, messages, max_retries=3, delay=2):
+    """
+    Вызов LLM с механизмом повторных попыток при ошибках API.
+    """
+    for attempt in range(max_retries):
+        try:
+            return await llm.ainvoke(messages)
+        except Exception as e:
+            if attempt == max_retries - 1:
+                raise e
+            logger.warning(f"Ошибка при вызове LLM (попытка {attempt + 1}): {e}. Повтор через {delay} сек...")
+            await asyncio.sleep(delay)
+            delay *= 2 # Экспоненциальная задержка
 
 def fan_out_router(state: ProjectState) -> list[Send]:
     """
@@ -32,7 +52,7 @@ async def fan_out_node(state: ProjectState) -> dict:
     Узел-диспетчер перед параллельным запуском. Сбрасывает буфер вывода агентов.
     """
     return {
-        "agent_outputs": [],
+        "agent_outputs": None, # Сброс через наш редьюсер replace_list (None -> [])
         "clarification_round": state.clarification_round + 1,
     }
 
@@ -58,34 +78,52 @@ def make_agent_node(role: AgentRole):
             other_agents_context=other_context
         )
         
-        # Вызов LLM
-        response = await llm.ainvoke([
-            SystemMessage(content=system_prompt),
-            HumanMessage(content="Проанализируй текущее состояние и предоставь AgentOutput в формате JSON.")
-        ])
+        # Вызов LLM с ретраями
+        response = None
+        try:
+            response = await invoke_llm_with_retry(llm, [
+                SystemMessage(content=system_prompt),
+                HumanMessage(content="Проанализируй текущее состояние и предоставь AgentOutput в формате JSON.")
+            ])
+            raw_content = response.content.strip()
+        except Exception as e:
+            raw_content = f"Ошибка API после нескольких попыток: {e}"
+            logger.error(f"Агент {role}: {raw_content}")
         
-        # Извлечение JSON из ответа
-        raw_content = response.content
+        # Ищем блок JSON
+        json_str = raw_content
         if "```json" in raw_content:
-            raw_content = raw_content.split("```json")[1].split("```")[0]
+            json_str = raw_content.split("```json")[1].split("```")[0].strip()
+        elif "```" in raw_content:
+            json_str = raw_content.split("```")[1].split("```")[0].strip()
             
         try:
-            output = AgentOutput.model_validate_json(raw_content.strip())
+            # Пытаемся найти границы JSON если LLM добавила лишний текст
+            start_idx = json_str.find("{")
+            end_idx = json_str.rfind("}")
+            if start_idx != -1 and end_idx != -1:
+                json_str = json_str[start_idx:end_idx+1]
+                
+            data = json.loads(json_str)
+            output = AgentOutput.model_validate(data)
             output.role = role # Гарантируем корректность роли
         except Exception as e:
-            print(f"Ошибка валидации вывода агента {role}: {e}")
+            logger.error(f"!!! Ошибка валидации вывода агента {role} !!!")
+            logger.error(f"Ошибка: {e}")
+            logger.debug(f"Сырой контент от LLM:\n{raw_content}")
+            
             # Возвращаем пустой объект в случае ошибки парсинга для MVP
             output = AgentOutput(
                 role=role, 
                 analysis=f"Ошибка парсинга: {e}", 
                 proposed_knowledge_updates={}, 
                 new_questions=[], 
-                concerns=[f"Ошибка парсинга JSON: {e}"]
+                concerns=[f"Ошибка JSON или API: {e}"]
             )
             
         return {
-            "agent_outputs": [output], # В LangGraph списки объединяются через reducer (add)
-            "messages": [response]
+            "agent_outputs": [output], # В LangGraph списки объединяются через reducer
+            "messages": [response] if response else []
         }
     
     agent_node.__name__ = f"{role.lower()}_node"
@@ -117,26 +155,42 @@ async def synthesize_node(state: ProjectState) -> dict:
     2. Добавь новые открытые вопросы (open_questions).
     3. Зафиксируй принятые решения в decision_log.
     
-    Ответь ТОЛЬКО валидным JSON с ключами: knowledge_graph, open_questions, decision_log.
+    {SYNTHESIS_SCHEMA}
     """
     
-    response = await llm.ainvoke([HumanMessage(content=synthesis_prompt)])
+    try:
+        response = await invoke_llm_with_retry(llm, [HumanMessage(content=synthesis_prompt)])
+        raw_content = response.content
+    except Exception as e:
+        logger.error(f"Ошибка в узле синтеза (API): {e}")
+        return {"agent_outputs": None}
     
-    raw_content = response.content
     if "```json" in raw_content:
         raw_content = raw_content.split("```json")[1].split("```")[0]
         
     try:
-        updates = json.loads(raw_content.strip())
+        # Пытаемся найти границы JSON если LLM добавила лишний текст
+        json_str = raw_content.strip()
+        start_idx = json_str.find("{")
+        end_idx = json_str.rfind("}")
+        if start_idx != -1 and end_idx != -1:
+            json_str = json_str[start_idx:end_idx+1]
+            
+        updates = json.loads(json_str)
+        
+        # Важно: фильтруем только ожидающие вопросы
+        new_questions = [q for q in updates.get("open_questions", []) if q.get("status") == "waiting_user"]
+        
         return {
             "knowledge_graph": updates.get("knowledge_graph", state.knowledge_graph.model_dump()),
-            "open_questions": state.open_questions + updates.get("open_questions", []),
+            "open_questions": [q for q in state.open_questions if q.status != "waiting_user"] + new_questions,
             "decision_log": state.decision_log + updates.get("decision_log", []),
-            "agent_outputs": [] # Сброс буфера после синтеза
+            "agent_outputs": None # Сброс буфера после синтеза
         }
     except Exception as e:
-        print(f"Ошибка в узле синтеза: {e}")
-        return {"agent_outputs": []}
+        logger.error(f"Ошибка в узле синтеза: {e}")
+        logger.debug(f"Сырой контент от LLM:\n{raw_content}")
+        return {"agent_outputs": None}
 
 def consensus_check(state: ProjectState) -> str:
     """

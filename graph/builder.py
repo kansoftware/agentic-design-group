@@ -10,17 +10,10 @@ from .nodes import (
 def build_graph(checkpointer=None):
     """
     Сборка и компиляция графа состояний.
-    
-    Args:
-        checkpointer: Опциональный объект для сохранения чекпоинтов (например, PostgresSaver).
-        
-    Returns:
-        CompiledGraph: Скомпилированный граф LangGraph.
     """
-    # Инициализация графа на основе схемы ProjectState
     workflow = StateGraph(ProjectState)
 
-    # Регистрация всех узлов
+    # Регистрация узлов
     workflow.add_node("input_node", input_node)
     workflow.add_node("fan_out_node", fan_out_node)
     workflow.add_node("pm_node", pm_node)
@@ -32,54 +25,56 @@ def build_graph(checkpointer=None):
     workflow.add_node("timeout_node", timeout_node)
     workflow.add_node("doc_gen_node", doc_gen_node)
 
-    # Определение ребер и логики переходов
+    # Логика переходов
     workflow.set_entry_point("input_node")
-    
-    # От ввода к диспетчеру параллельного запуска
     workflow.add_edge("input_node", "fan_out_node")
 
-    # Параллельный запуск 4-х агентов (Fan-Out)
+    # Fan-Out: параллельный запуск
+    # В LangGraph 0.2+ Send используется для map-reduce. 
+    # Если мы хотим просто параллельный запуск фиксированных узлов, 
+    # можно использовать обычные ребра к нескольким узлам.
+    # fan_out_router возвращает список Send, что правильно для динамического запуска.
     workflow.add_conditional_edges(
         "fan_out_node",
         fan_out_router,
+        # Список узлов-адресатов для валидации
         ["pm_node", "arch_node", "ux_node", "qa_node"]
     )
 
-    # Сбор результатов всех агентов в узел синтеза (Fan-In)
-    for agent in ["pm_node", "arch_node", "ux_node", "qa_node"]:
-        workflow.add_edge(agent, "synthesize_node")
+    # Fan-In: сбор результатов
+    workflow.add_edge("pm_node", "synthesize_node")
+    workflow.add_edge("arch_node", "synthesize_node")
+    workflow.add_edge("ux_node", "synthesize_node")
+    workflow.add_edge("qa_node", "synthesize_node")
 
-    # Проверка консенсуса после синтеза
+    # Проверка консенсуса и лимита итераций
+    def main_router(state: ProjectState) -> str:
+        # 1. Проверяем консенсус (есть ли вопросы к пользователю)
+        if consensus_check(state) == "ready":
+            return "ready"
+        
+        # 2. Если не готовы, проверяем лимит итераций
+        return iteration_check(state)
+
     workflow.add_conditional_edges(
         "synthesize_node",
-        consensus_check,
+        main_router,
         {
-            "ready": "doc_gen_node", # Если все готово - генерируем документы
-            "needs_clarification": "iteration_check" # Иначе проверяем итерации
-        }
-    )
-    
-    # Узел проверки лимита раундов уточнения
-    workflow.add_node("iteration_check", iteration_check)
-    workflow.add_conditional_edges(
-        "iteration_check",
-        lambda x: x, # iteration_check возвращает строку напрямую
-        {
-            "timeout": "timeout_node", # Превышен лимит - идем в таймаут
-            "continue": "wait_user_node" # Иначе ждем ответа пользователя
+            "ready": "doc_gen_node",
+            "timeout": "timeout_node",
+            "continue": "wait_user_node"
         }
     )
 
-    # Точки выхода из графа
-    workflow.add_edge("wait_user_node", END) # Остановка для ожидания ввода
-    workflow.add_edge("timeout_node", "doc_gen_node") # Таймаут ведет к генерации того, что есть
-    workflow.add_edge("doc_gen_node", END) # Завершение работы
-
-    # Компиляция графа с поддержкой прерываний перед ожиданием пользователя
-    if checkpointer:
-        return workflow.compile(
-            checkpointer=checkpointer, 
-            interrupt_before=["wait_user_node"]
-        )
+    # Цикл диалога: после ожидания пользователя возвращаемся в начало раунда
+    workflow.add_edge("wait_user_node", "fan_out_node")
     
-    return workflow.compile(interrupt_before=["wait_user_node"])
+    # Точки выхода
+    workflow.add_edge("timeout_node", "doc_gen_node")
+    workflow.add_edge("doc_gen_node", END)
+
+    # Компиляция с прерыванием
+    return workflow.compile(
+        checkpointer=checkpointer,
+        interrupt_before=["wait_user_node"]
+    )

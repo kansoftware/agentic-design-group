@@ -13,7 +13,7 @@ def get_llm(is_pm: bool = False):
         api_key=Config.OPENROUTER_API_KEY,
         base_url="https://openrouter.ai/api/v1",
         temperature=0.3, # Низкая температура для более детерминированных ответов
-        max_tokens=2048,
+        max_tokens=2048, # type: ignore[call-arg]
         # Добавляем заголовки для OpenRouter (опционально, но полезно)
         default_headers={
             "HTTP-Referer": "https://github.com/agentic-design-group",

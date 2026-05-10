@@ -11,16 +11,20 @@ async def get_mcp_tools(server_names: list[str]) -> list:
     Returns:
         list: Список инструментов (tools), совместимых с LangChain.
     """
-    # Выбираем только активные и существующие серверы
-    servers = {name: MCP_SERVERS[name] for name in server_names if name in MCP_SERVERS}
+    # Выбираем только активные и существующие серверы и фильтруем параметры для подключения
+    connections = {
+        name: {k: v for k, v in MCP_SERVERS[name].items() if k in ["url", "transport", "command", "args", "env", "cwd"]}
+        for name in server_names if name in MCP_SERVERS
+    }
     
-    if not servers:
+    if not connections:
         return []
         
     try:
         # Инициализация клиента для нескольких серверов
-        async with MultiServerMCPClient(servers) as client:
-            tools = client.get_tools()
+        # В версии 0.1.0 MultiServerMCPClient не является контекстным менеджером
+        client = MultiServerMCPClient(connections=connections)  # type: ignore[arg-type]
+        tools = await client.get_tools()
         return tools
     except Exception as e:
         # В случае ошибки возвращаем пустой список и выводим предупреждение

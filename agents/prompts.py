@@ -126,6 +126,8 @@ AGENT_PROMPTS = {
 
 МНЕНИЯ ДРУГИХ АГЕНТОВ:
 {other_agents_context}
+""" + AGENT_OUTPUT_SCHEMA.replace("{role}", "QA")
+}
 
 
 DOC_GEN_PROMPT = """

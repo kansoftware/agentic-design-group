@@ -2,6 +2,7 @@ import streamlit as st
 import asyncio
 from core.state import ProjectState
 from graph.builder import build_graph
+from db.client import save_project_state, get_all_projects, load_project_state
 
 # Настройка страницы Streamlit
 st.set_page_config(page_title="Agentic Design Group", layout="wide")
@@ -28,6 +29,38 @@ with st.sidebar:
     st.info(f"Фаза: {st.session_state.project_state.current_phase}")
     st.info(f"Раунд обсуждения: {st.session_state.project_state.clarification_round}")
     st.metric("Использовано токенов", st.session_state.project_state.total_tokens_used)
+    
+    st.divider()
+    st.header("Управление проектом")
+    
+    if st.button("💾 Сохранить в БД"):
+        async def save():
+            await save_project_state(st.session_state.project_state)
+        try:
+            asyncio.run(save())
+            st.success("Проект сохранен!")
+        except Exception as e:
+            st.error(f"Ошибка сохранения: {e}")
+        
+    # Загрузка проектов
+    try:
+        projects = asyncio.run(get_all_projects())
+        project_options = {p['id']: f"{p['title']} ({p['status']})" for p in projects}
+        selected_proj = st.selectbox(
+            "Загрузить проект", 
+            options=[""] + list(project_options.keys()), 
+            format_func=lambda x: project_options.get(x, "Выберите проект...")
+        )
+        
+        if st.button("📂 Загрузить"):
+            if selected_proj:
+                loaded_state = asyncio.run(load_project_state(selected_proj))
+                if loaded_state:
+                    st.session_state.project_state = loaded_state
+                    st.success("Проект загружен!")
+                    st.rerun()
+    except Exception as e:
+        st.error(f"БД недоступна: {e}")
 
 # Основной интерфейс ввода
 user_input = st.text_area("Опишите вашу идею или ответьте на вопросы агентов:", height=150)

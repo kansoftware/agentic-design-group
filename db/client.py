@@ -86,7 +86,7 @@ async def load_project_state(project_id: str) -> ProjectState | None:
             )
             row = await cur.fetchone()
             if row:
-                return ProjectState.model_validate_json(row[0])
+                return ProjectState.model_validate(row[0])
             return None
 
 async def delete_project(project_id: str):

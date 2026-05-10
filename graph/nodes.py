@@ -2,9 +2,10 @@ import json
 import pathlib
 import asyncio
 import logging
-from langchain_core.messages import SystemMessage, HumanMessage
+import re
+from langchain_core.messages import BaseMessage, SystemMessage, HumanMessage
 from core.state import ProjectState, AgentOutput, AgentRole
-from agents.prompts import AGENT_PROMPTS, SYNTHESIS_SCHEMA
+from agents.prompts import AGENT_PROMPTS, SYNTHESIS_SCHEMA, FIX_JSON_PROMPT
 from agents.llm import get_llm
 from langgraph.types import Send
 from core.config import Config
@@ -37,6 +38,32 @@ async def invoke_llm_with_retry(llm, messages, max_retries=3, delay=2):
                 logger.warning(f"Ошибка при вызове LLM (попытка {attempt + 1}): {e}. Повтор через {delay} сек...")
                 await asyncio.sleep(delay)
                 delay *= 2 # Экспоненциальная задержка
+
+async def fix_json_with_llm(llm, raw_content: str, error_message: str) -> str:
+    """
+    Попытка исправить невалидный JSON с помощью LLM (1 попытка).
+    """
+    prompt = FIX_JSON_PROMPT.format(error=error_message, raw_content=raw_content)
+    logger.info("Запрашиваем у LLM исправление JSON-ответа...")
+    try:
+        response = await invoke_llm_with_retry(llm, [HumanMessage(content=prompt)], max_retries=1)
+        fixed_content = response.content.strip()
+        
+        # Очищаем от возможных Markdown-блоков
+        if "```json" in fixed_content:
+            fixed_content = fixed_content.split("```json")[1].split("```")[0].strip()
+        elif "```" in fixed_content:
+            fixed_content = fixed_content.split("```")[1].split("```")[0].strip()
+            
+        start_idx = fixed_content.find("{")
+        end_idx = fixed_content.rfind("}")
+        if start_idx != -1 and end_idx != -1:
+            fixed_content = fixed_content[start_idx:end_idx+1]
+            
+        return fixed_content
+    except Exception as e:
+        logger.error(f"Не удалось исправить JSON: {e}")
+        return raw_content
 
 def fan_out_router(state: ProjectState) -> list[Send]:
     """
@@ -92,11 +119,15 @@ def make_agent_node(role: AgentRole):
         
         # Вызов LLM с ретраями
         response = None
+        
+        # Формируем историю сообщений: системный промпт + история из стейта + команда на анализ
+        messages_to_send: list[BaseMessage] = [SystemMessage(content=system_prompt)]
+        if state.messages:
+            messages_to_send.extend(state.messages)
+        messages_to_send.append(HumanMessage(content="Проанализируй текущее состояние и предоставь AgentOutput в формате JSON."))
+        
         try:
-            response = await invoke_llm_with_retry(llm, [
-                SystemMessage(content=system_prompt),
-                HumanMessage(content="Проанализируй текущее состояние и предоставь AgentOutput в формате JSON.")
-            ])
+            response = await invoke_llm_with_retry(llm, messages_to_send)
             raw_content = response.content.strip()
         except Exception as e:
             raw_content = f"Ошибка API после нескольких попыток: {e}"
@@ -124,14 +155,25 @@ def make_agent_node(role: AgentRole):
             logger.error(f"Ошибка: {e}")
             logger.debug(f"Сырой контент от LLM:\n{raw_content}")
             
-            # Возвращаем пустой объект в случае ошибки парсинга для MVP
-            output = AgentOutput(
-                role=role, 
-                analysis=f"Ошибка парсинга: {e}", 
-                proposed_knowledge_updates={}, 
-                new_questions=[], 
-                concerns=[f"Ошибка JSON или API: {e}"]
-            )
+            # Попытка исправить с помощью LLM
+            fixed_json_str = await fix_json_with_llm(llm, raw_content, str(e))
+            try:
+                data = json.loads(fixed_json_str)
+                output = AgentOutput.model_validate(data)
+                output.role = role # Гарантируем корректность роли
+                logger.info(f"JSON для агента {role} успешно исправлен.")
+            except Exception as fix_e:
+                logger.error(f"!!! Не удалось исправить JSON агента {role} !!!")
+                logger.error(f"Ошибка повторного парсинга: {fix_e}")
+                
+                # Возвращаем пустой объект в случае ошибки парсинга для MVP
+                output = AgentOutput(
+                    role=role, 
+                    analysis=f"Ошибка парсинга: {e}", 
+                    proposed_knowledge_updates={}, 
+                    new_questions=[], 
+                    concerns=[f"Ошибка JSON или API: {e}"]
+                )
             
         return {
             "agent_outputs": [output], # В LangGraph списки объединяются через reducer
@@ -202,7 +244,23 @@ async def synthesize_node(state: ProjectState) -> dict:
     except Exception as e:
         logger.error(f"Ошибка в узле синтеза: {e}")
         logger.debug(f"Сырой контент от LLM:\n{raw_content}")
-        return {"agent_outputs": None}
+        
+        # Попытка исправить с помощью LLM
+        fixed_json_str = await fix_json_with_llm(llm, raw_content, str(e))
+        try:
+            updates = json.loads(fixed_json_str)
+            new_questions = [q for q in updates.get("open_questions", []) if q.get("status") == "waiting_user"]
+            logger.info("JSON узла синтеза успешно исправлен.")
+            return {
+                "knowledge_graph": updates.get("knowledge_graph", state.knowledge_graph.model_dump()),
+                "open_questions": [q for q in state.open_questions if q.status != "waiting_user"] + new_questions,
+                "decision_log": state.decision_log + updates.get("decision_log", []),
+                "agent_outputs": None # Сброс буфера после синтеза
+            }
+        except Exception as fix_e:
+            logger.error("!!! Не удалось исправить JSON узла синтеза !!!")
+            logger.error(f"Ошибка повторного парсинга: {fix_e}")
+            return {"agent_outputs": None}
 
 def consensus_check(state: ProjectState) -> str:
     """
@@ -243,7 +301,7 @@ async def doc_gen_node(state: ProjectState) -> dict:
     docs_dir = pathlib.Path("docs/generated")
     docs_dir.mkdir(parents=True, exist_ok=True)
     
-    llm = get_llm(is_pm=True)
+    llm = get_llm(is_pm=True, max_tokens=8192)
     
     prompt = DOC_GEN_PROMPT.format(
         knowledge_graph=state.knowledge_graph.model_dump_json(indent=2)
@@ -254,7 +312,19 @@ async def doc_gen_node(state: ProjectState) -> dict:
             SystemMessage(content=prompt),
             HumanMessage(content="Сгенерируй финальное ТЗ.")
         ])
-        markdown_content = response.content.strip()
+        raw_content = response.content.strip()
+        
+        # Парсинг рассуждений (блок <think>)
+        markdown_content = raw_content
+        think_match = re.search(r"<think>(.*?)</think>", raw_content, re.DOTALL)
+        if think_match:
+            reasoning = think_match.group(1).strip()
+            logger.info(f"--- РАССУЖДЕНИЯ МОДЕЛИ ПРИ ГЕНЕРАЦИИ ТЗ ---\n{reasoning}\n------------------------------------------")
+            # Удаляем блок рассуждений из итогового контента
+            markdown_content = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL).strip()
+        else:
+            logger.warning("Блок рассуждений <think> не найден в ответе модели.")
+
     except Exception as e:
         logger.error(f"Ошибка при генерации ТЗ: {e}")
         markdown_content = f"# Итоговое ТЗ\n\nОшибка генерации через LLM: {e}\n\n" + state.knowledge_graph.model_dump_json(indent=2)

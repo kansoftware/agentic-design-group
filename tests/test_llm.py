@@ -98,6 +98,16 @@ class TestStripThink:
         text = "<think>a\nb</think>Один <think>c</think>Два"
         assert strip_think(text) == "Один Два"
 
+    def test_unclosed_trailing_block(self) -> None:
+        assert strip_think("Ответ<think>обрезано на полусло") == "Ответ"
+
+    def test_unclosed_block_logged_at_debug(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.DEBUG):
+            strip_think("<think>хвост")
+        assert any("хвост" in r.message for r in caplog.records)
+
     def test_logs_reasoning_at_debug(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.DEBUG):
             strip_think("<think>секрет</think>x")
@@ -277,3 +287,25 @@ class TestFakeLLMClient:
     async def test_custom_tokens(self) -> None:
         fake = FakeLLMClient(responses={("pm", str): "x"}, tokens_per_call=7)
         assert (await fake.text("pm", MESSAGES)).tokens == 7
+
+    async def test_max_tokens_via_protocol_is_recorded(self) -> None:
+        fake = FakeLLMClient(responses={("pm", str): "# ТЗ"})
+        client: LLMClient = fake
+        await client.text("pm", MESSAGES, max_tokens=16384)
+        await client.text("pm", MESSAGES)
+        assert [c.max_tokens for c in fake.calls] == [16384, None]
+
+
+class TestOpenRouterClientMaxTokens:
+    async def test_text_passes_max_tokens_to_model(self) -> None:
+        client = OpenRouterClient(make_config())
+        seen: list[tuple[str, int | None]] = []
+        model = FakeModel()
+
+        def fake_model(tier: str, max_tokens: int | None = None) -> FakeModel:
+            seen.append((tier, max_tokens))
+            return model
+
+        client._model = fake_model  # type: ignore[method-assign,assignment]
+        await client.text("pm", MESSAGES, max_tokens=999)
+        assert seen == [("pm", 999)]

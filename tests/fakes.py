@@ -7,10 +7,10 @@ from typing import Any
 from langchain_core.messages import BaseMessage
 from pydantic import BaseModel
 
-from agentic_design_group.agents.llm import LLMResult, Tier
+from agentic_design_group.agents.llm import LLMResult, LLMTier
 
 # Ключ ответа: (уровень модели, схема или str для текстового вызова)
-ResponseKey = tuple[Tier, type[Any]]
+ResponseKey = tuple[LLMTier, type[Any]]
 # Значение ответа: готовое значение, функция от сообщений или исключение
 Response = Any
 
@@ -19,9 +19,10 @@ Response = Any
 class Call:
     """Запись об одном вызове клиента."""
 
-    tier: Tier
+    tier: LLMTier
     schema: type[Any]
     messages: Sequence[BaseMessage]
+    max_tokens: int | None = None
 
 
 class FakeLLMClient:
@@ -44,14 +45,18 @@ class FakeLLMClient:
         self.tokens_per_call = tokens_per_call
         self.calls: list[Call] = []
 
-    def count(self, tier: Tier, schema: type[Any]) -> int:
+    def count(self, tier: LLMTier, schema: type[Any]) -> int:
         """Число вызовов с данным уровнем и схемой."""
         return sum(1 for c in self.calls if c.tier == tier and c.schema is schema)
 
     def _respond(
-        self, tier: Tier, schema: type[Any], messages: Sequence[BaseMessage]
+        self,
+        tier: LLMTier,
+        schema: type[Any],
+        messages: Sequence[BaseMessage],
+        max_tokens: int | None = None,
     ) -> Any:
-        self.calls.append(Call(tier, schema, messages))
+        self.calls.append(Call(tier, schema, messages, max_tokens))
         try:
             response = self.responses[(tier, schema)]
         except KeyError:
@@ -65,15 +70,20 @@ class FakeLLMClient:
         return response
 
     async def structured[T: BaseModel](
-        self, tier: Tier, schema: type[T], messages: Sequence[BaseMessage]
+        self, tier: LLMTier, schema: type[T], messages: Sequence[BaseMessage]
     ) -> LLMResult[T]:
         """Возвращает заданный структурированный ответ."""
         value: T = self._respond(tier, schema, messages)
         return LLMResult(value=value, tokens=self.tokens_per_call)
 
-    async def text(self, tier: Tier, messages: Sequence[BaseMessage]) -> LLMResult[str]:
-        """Возвращает заданный текстовый ответ."""
-        value: str = self._respond(tier, str, messages)
+    async def text(
+        self,
+        tier: LLMTier,
+        messages: Sequence[BaseMessage],
+        max_tokens: int | None = None,
+    ) -> LLMResult[str]:
+        """Возвращает заданный текстовый ответ и запоминает max_tokens."""
+        value: str = self._respond(tier, str, messages, max_tokens)
         return LLMResult(value=value, tokens=self.tokens_per_call)
 
 

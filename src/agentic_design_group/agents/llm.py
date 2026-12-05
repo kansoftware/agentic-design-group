@@ -17,9 +17,10 @@ from agentic_design_group.core.config import AppConfig
 logger = logging.getLogger(__name__)
 
 # Уровень модели: "pm" - сильная модель (синтез, ТЗ), "agent" - быстрая
-Tier = Literal["pm", "agent"]
+LLMTier = Literal["pm", "agent"]
 
-_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+# Закрытые блоки и незакрытый хвост (обрезанный вывод) до конца строки
+_THINK_RE = re.compile(r"<think>(.*?)(?:</think>|\Z)", re.DOTALL)
 
 
 class LLMOutputError(Exception):
@@ -38,13 +39,18 @@ class LLMClient(Protocol):
     """Интерфейс LLM-клиента, от которого зависят узлы графа."""
 
     async def structured[T: BaseModel](
-        self, tier: Tier, schema: type[T], messages: Sequence[BaseMessage]
+        self, tier: LLMTier, schema: type[T], messages: Sequence[BaseMessage]
     ) -> LLMResult[T]:
         """Вызов со структурированным выводом по pydantic-схеме."""
         ...
 
-    async def text(self, tier: Tier, messages: Sequence[BaseMessage]) -> LLMResult[str]:
-        """Вызов с текстовым ответом."""
+    async def text(
+        self,
+        tier: LLMTier,
+        messages: Sequence[BaseMessage],
+        max_tokens: int | None = None,
+    ) -> LLMResult[str]:
+        """Вызов с текстовым ответом (max_tokens - необязательный лимит)."""
         ...
 
 
@@ -75,7 +81,7 @@ class OpenRouterClient:
         self._config = config
         # Ключ проверяем сразу, чтобы ошибка проявилась при создании клиента
         self._api_key = SecretStr(config.require_api_key())
-        self._models: dict[tuple[Tier, int], ChatOpenAI] = {}
+        self._models: dict[tuple[LLMTier, int], ChatOpenAI] = {}
         self._semaphores: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, asyncio.Semaphore
         ] = weakref.WeakKeyDictionary()
@@ -89,7 +95,7 @@ class OpenRouterClient:
             self._semaphores[loop] = semaphore
         return semaphore
 
-    def _model(self, tier: Tier, max_tokens: int | None = None) -> ChatOpenAI:
+    def _model(self, tier: LLMTier, max_tokens: int | None = None) -> ChatOpenAI:
         """Возвращает (с кэшированием) модель для уровня и лимита токенов."""
         config = self._config
         limit = max_tokens or config.LLM_DEFAULT_MAX_TOKENS
@@ -114,13 +120,12 @@ class OpenRouterClient:
 
     async def structured[T: BaseModel](
         self,
-        tier: Tier,
+        tier: LLMTier,
         schema: type[T],
         messages: Sequence[BaseMessage],
-        max_tokens: int | None = None,
     ) -> LLMResult[T]:
         """Вызов со структурированным выводом; ошибка разбора -> LLMOutputError."""
-        runnable = self._model(tier, max_tokens).with_structured_output(
+        runnable = self._model(tier).with_structured_output(
             schema,
             method=self._config.LLM_STRUCTURED_METHOD,
             include_raw=True,
@@ -137,7 +142,7 @@ class OpenRouterClient:
 
     async def text(
         self,
-        tier: Tier,
+        tier: LLMTier,
         messages: Sequence[BaseMessage],
         max_tokens: int | None = None,
     ) -> LLMResult[str]:

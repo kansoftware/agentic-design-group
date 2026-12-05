@@ -25,14 +25,16 @@ logger = logging.getLogger(__name__)
 
 
 def create_repository(config: AppConfig) -> ProjectRepository:
-    """Создаёт пул, проверяет доступность БД и применяет схему.
+    """Создаёт пул и проверяет доступность БД.
 
+    Схему приложение не применяет: у пользователя приложения может не быть прав
+    на ``CREATE EXTENSION``. Схема создаётся командой ``agentic-design-init-db``.
     При ошибке пул закрывается, исключение пробрасывается вызывающему.
     """
     pool = create_pool(config.POSTGRES_URL)
     try:
         repository = ProjectRepository(pool)
-        repository.ensure_schema()
+        repository.check_connection()
     except Exception:
         pool.close()
         raise

@@ -19,6 +19,21 @@ def critique_node_name(role: AgentRole) -> str:
     return f"critique_{role.lower()}"
 
 
+def route_at_round_start(
+    state: ProjectState, config: AppConfig
+) -> list[str] | Literal["timeout"]:
+    """Решает, запускать ли раунд или сразу завершать проект.
+
+    Если бюджет токенов исчерпан уже к началу раунда (например, из-за
+    повторов раунда с падающим синтезом), агенты не запускаются: граф идёт
+    в ``timeout`` -> ``doc_gen`` и формирует документ из имеющихся знаний.
+    Иначе запускаются все четыре агента анализа.
+    """
+    if state.total_tokens_used >= config.TOKEN_BUDGET:
+        return "timeout"
+    return [analysis_node_name(role) for role in ROLES]
+
+
 def route_after_analysis(
     state: ProjectState, config: AppConfig
 ) -> list[str] | Literal["synthesize"]:
@@ -37,6 +52,9 @@ def route_after_synthesis(
     state: ProjectState, config: AppConfig
 ) -> Literal["doc_gen", "timeout", "await_user"]:
     """Решает, что делать после синтеза.
+
+    Бюджет токенов проверяется также в начале раунда (``route_at_round_start``):
+    иначе повторы раунда после сбоя синтеза тратили бы токены без ограничений.
 
     Порядок проверок важен:
     1. Ошибка синтеза -> раунд не засчитан, ждём пользователя (повтор запуска).

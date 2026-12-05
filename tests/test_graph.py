@@ -27,6 +27,7 @@ from agentic_design_group.graph.builder import build_graph
 from agentic_design_group.graph.routing import (
     route_after_analysis,
     route_after_synthesis,
+    route_at_round_start,
 )
 from tests.fakes import FakeLLMClient, ResponseKey
 
@@ -371,6 +372,38 @@ class TestLimits:
         assert "PRD.md" in result["generated_docs"]
         assert client.count("pm", str) == 1
 
+    async def test_budget_exhausted_at_round_start_skips_agents(self) -> None:
+        client = make_client()
+        graph = build_graph(client, make_config(TOKEN_BUDGET=500))
+
+        result = await graph.ainvoke(
+            make_state(
+                total_tokens_used=500,
+                clarification_round=1,
+                last_error="Ошибка синтеза: сбой",
+            )
+        )
+
+        assert client.count("agent", AgentOutput) == 0
+        assert client.count("pm", SynthesisOutput) == 0
+        assert client.count("pm", str) == 1
+        assert result["current_phase"] == "completed"
+        assert "PRD.md" in result["generated_docs"]
+        assert result["clarification_round"] == 1
+        assert result["last_error"] is None
+
+    async def test_budget_not_exhausted_at_round_start_runs_normally(self) -> None:
+        client = make_client()
+        graph = build_graph(client, make_config(TOKEN_BUDGET=100_000))
+
+        result = await graph.ainvoke(make_state(total_tokens_used=499))
+
+        assert client.count("agent", AgentOutput) == 8
+        assert client.count("pm", SynthesisOutput) == 1
+        assert client.count("pm", str) == 0
+        assert result["clarification_round"] == 1
+        assert result["generated_docs"] == {}
+
     async def test_tokens_are_summed_and_added_to_input(self) -> None:
         client = make_client(tokens_per_call=100)
         graph = build_graph(client, make_config(DEBATE_ENABLED=True))
@@ -418,6 +451,19 @@ class TestRouting:
         )
         config = make_config(DEBATE_ENABLED=debate)
         assert route_after_analysis(state, config) == expected
+
+    def test_route_at_round_start(self) -> None:
+        config = make_config(TOKEN_BUDGET=1000)
+        assert route_at_round_start(make_state(total_tokens_used=999), config) == [
+            "analyze_pm",
+            "analyze_architect",
+            "analyze_ux",
+            "analyze_qa",
+        ]
+        assert (
+            route_at_round_start(make_state(total_tokens_used=1000), config)
+            == "timeout"
+        )
 
     def test_route_after_analysis_without_successful_reports_skips_critique(
         self,

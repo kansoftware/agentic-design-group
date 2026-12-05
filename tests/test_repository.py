@@ -189,6 +189,23 @@ class TestListAndDeleteWithFakePool:
         assert sql.strip() == "DELETE FROM projects WHERE id = %s"
         assert params == ("p1",)
 
+    def test_check_connection_executes_select_1(self) -> None:
+        repo, pool = make_repo()
+        repo.check_connection()
+        assert pool.checkouts == 1
+        assert [e[1] for e in pool.events] == ["SELECT 1"]
+
+    def test_check_connection_propagates_errors(self) -> None:
+        class BrokenPool:
+            @contextmanager
+            def connection(self) -> Iterator[None]:
+                raise ConnectionError("нет соединения")
+                yield
+
+        repo = ProjectRepository(BrokenPool())  # type: ignore[arg-type]
+        with pytest.raises(ConnectionError):
+            repo.check_connection()
+
     def test_ensure_schema_executes_schema_sql(self) -> None:
         repo, pool = make_repo()
         repo.ensure_schema()
@@ -316,6 +333,9 @@ class TestRepositoryDb:
         assert loaded.clarification_round == 2
         assert loaded.title == "Новое имя"
         assert loaded.user_inputs[0].text == "идея"
+
+    def test_check_connection_on_real_db(self, repo: ProjectRepository) -> None:
+        repo.check_connection()
 
     def test_ensure_schema_is_idempotent(self, repo: ProjectRepository) -> None:
         repo.ensure_schema()

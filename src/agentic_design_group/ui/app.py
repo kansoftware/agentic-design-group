@@ -10,6 +10,7 @@ import logging
 import uuid
 
 import streamlit as st
+from psycopg.errors import UndefinedTable
 
 from agentic_design_group.agents.llm import LLMClient
 from agentic_design_group.core.config import get_config
@@ -113,8 +114,12 @@ def render_sidebar(repository: ProjectRepository | None) -> None:
         st.header("Управление проектом")
         # Ключ зависит от проекта: при загрузке другого проекта поле обновится.
         # Осознанное исключение из правила «состояние меняется после успеха
-        # раунда»: правка названия применяется сразу и сохраняется со
-        # следующим сохранением или раундом.
+        # раунда»: правка названия применяется сразу, в БД попадает позже.
+        # execute_round сохраняет вход раунда (с новым названием) до запуска;
+        # если раунд упал до этого сохранения, название живёт только в сессии
+        # до следующего сохранения. При повторе раунда вход не сохраняется
+        # повторно, поэтому правки названия остаются в сессии, пока не будет
+        # сохранён результат раунда.
         state.title = st.text_input(
             "Название проекта", value=state.title, key=f"title_{state.project_id}"
         )
@@ -152,7 +157,10 @@ def render_project_storage(repository: ProjectRepository, state: ProjectState) -
         projects = repository.list_projects()
     except Exception as error:  # noqa: BLE001 - список проектов не критичен
         logger.warning("Не удалось получить список проектов", exc_info=True)
-        st.error(f"Не удалось получить список проектов: {error}")
+        if isinstance(error, UndefinedTable):
+            st.error("Схема БД не применена: выполните `agentic-design-init-db`.")
+        else:
+            st.error(f"Не удалось получить список проектов: {error}")
         return
 
     st.write(f"Найдено проектов: {len(projects)}")
@@ -233,14 +241,21 @@ def render_question_inputs(state: ProjectState) -> list[Answer]:
 
 
 def execute_round(
-    graph: RoundGraph, repository: ProjectRepository | None, round_input: ProjectState
+    graph: RoundGraph,
+    repository: ProjectRepository | None,
+    round_input: ProjectState,
+    save_input: bool = True,
 ) -> ProjectState | None:
     """Сохраняет вход, запускает раунд и сохраняет результат.
+
+    ``save_input=False`` - для повтора раунда: вход уже сохранён ранее, и
+    дублировать снапшот не нужно.
 
     Возвращает итоговое состояние или ``None`` при сбое. Состояние сессии здесь
     не меняется: это делает вызывающий код после успеха.
     """
-    save_state(repository, round_input)
+    if save_input:
+        save_state(repository, round_input)
     with st.status("Агенты обсуждают проект...", expanded=True) as status:
 
         def on_status(node: str) -> None:
@@ -318,7 +333,7 @@ def render_controls(
         )
         return
 
-    result = execute_round(graph, repository, round_input)
+    result = execute_round(graph, repository, round_input, save_input=not retry)
     if result is not None:
         st.session_state[STATE_KEY] = result
         st.rerun()

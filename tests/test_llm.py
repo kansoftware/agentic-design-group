@@ -15,7 +15,8 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
-from pydantic import BaseModel
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, SecretStr
 
 from agentic_design_group.agents import llm as llm_module
 from agentic_design_group.agents.llm import (
@@ -316,6 +317,40 @@ class TestOpenRouterClient:
         with caplog.at_level(logging.WARNING):
             await client.aclose()
         assert "Не удалось закрыть клиент модели" in caplog.text
+
+    async def test_aclose_does_not_close_shared_sync_client(self) -> None:
+        """Общий кэшированный sync-клиент langchain-openai остаётся рабочим."""
+        config = make_config()
+        client = OpenRouterClient(config)
+        client._model("agent")
+        await client.aclose()
+
+        fresh = ChatOpenAI(
+            model="x",
+            api_key=SecretStr("k"),
+            base_url=config.OPENROUTER_BASE_URL,
+            timeout=config.LLM_TIMEOUT,
+            max_retries=config.LLM_MAX_RETRIES,
+        )
+        assert fresh.root_client._client.is_closed is False
+
+    async def test_aclose_closes_all_models_even_if_one_fails(self) -> None:
+        client = OpenRouterClient(make_config())
+        first = client._model("agent", 100)
+        second = client._model("pm", 200)
+        closed: list[str] = []
+
+        async def fail() -> None:
+            raise OSError("сбой закрытия")
+
+        async def ok() -> None:
+            closed.append("second")
+
+        first.root_async_client.close = fail  # type: ignore[method-assign]
+        second.root_async_client.close = ok  # type: ignore[method-assign]
+        await client.aclose()
+
+        assert closed == ["second"]
 
     async def test_aclose_is_idempotent_and_client_stays_usable(self) -> None:
         client = OpenRouterClient(make_config())

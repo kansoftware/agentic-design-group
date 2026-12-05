@@ -21,18 +21,25 @@ class FakePool:
         self.closed = True
 
 
-def test_create_repository_ensures_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_create_repository_checks_connection_without_applying_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     pool = FakePool()
     calls: list[str] = []
     monkeypatch.setattr(resources, "create_pool", lambda url: pool)
     monkeypatch.setattr(
-        ProjectRepository, "ensure_schema", lambda self: calls.append("schema")
+        ProjectRepository, "check_connection", lambda self: calls.append("check")
     )
+
+    def forbidden(self: Any) -> None:
+        raise AssertionError("приложение не должно применять схему")
+
+    monkeypatch.setattr(ProjectRepository, "ensure_schema", forbidden)
 
     repository = resources.create_repository(make_config())
 
     assert isinstance(repository, ProjectRepository)
-    assert calls == ["schema"]
+    assert calls == ["check"]
     assert not pool.closed
 
 
@@ -45,7 +52,7 @@ def test_create_repository_closes_pool_on_error(
         raise ConnectionError("БД недоступна")
 
     monkeypatch.setattr(resources, "create_pool", lambda url: pool)
-    monkeypatch.setattr(ProjectRepository, "ensure_schema", fail)
+    monkeypatch.setattr(ProjectRepository, "check_connection", fail)
 
     with pytest.raises(ConnectionError):
         resources.create_repository(make_config())

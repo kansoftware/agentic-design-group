@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from psycopg.errors import UndefinedTable
 from streamlit.testing.v1 import AppTest
 
 import agentic_design_group.ui.app as app_module
@@ -193,6 +194,8 @@ def test_retry_after_failure_does_not_duplicate_user_input(
     assert at.session_state["project_state"].last_error
     assert at.button[_index(at, START_BUTTON)].disabled
     assert not at.button[_index(at, "Повторить раунд")].disabled
+    # Первая попытка: сохранены вход и результат (с last_error)
+    assert [s.last_error is None for s in repository.saved] == [True, False]
 
     at.button[_index(at, "Повторить раунд")].click().run()
 
@@ -203,6 +206,9 @@ def test_retry_after_failure_does_not_duplicate_user_input(
     assert [u.text for u in state.user_inputs] == ["Идея"]
     assert not any(b.label == "Повторить раунд" for b in at.button)
     assert len(attempts) == 2
+    # Повтор не сохраняет вход заново: добавлен только результат
+    assert len(repository.saved) == 3
+    assert repository.saved[-1].clarification_round == 1
 
 
 def test_answering_question_marks_it_answered(
@@ -299,6 +305,33 @@ def test_completed_with_fallback_doc_shows_warning_not_error(
     assert any("запасным способом" in w.value for w in at.warning)
     assert [b.label for b in at.download_button] == ["📥 Скачать PRD.md"]
     assert not any(b.label == "Повторить раунд" for b in at.button)
+
+
+def test_missing_schema_shows_init_db_hint(
+    repository: FakeRepository, graph: None
+) -> None:
+    def no_tables() -> list[ProjectSummary]:
+        raise UndefinedTable('relation "projects" does not exist')
+
+    repository.list_projects = no_tables  # type: ignore[method-assign]
+    at = run_app()
+
+    assert not at.exception
+    assert any("agentic-design-init-db" in e.value for e in at.error)
+
+
+def test_other_list_error_shows_generic_message(
+    repository: FakeRepository, graph: None
+) -> None:
+    def broken() -> list[ProjectSummary]:
+        raise ConnectionError("обрыв")
+
+    repository.list_projects = broken  # type: ignore[method-assign]
+    at = run_app()
+
+    assert not at.exception
+    assert any("Не удалось получить список проектов" in e.value for e in at.error)
+    assert not any("agentic-design-init-db" in e.value for e in at.error)
 
 
 def test_saved_projects_are_listed(repository: FakeRepository, graph: None) -> None:

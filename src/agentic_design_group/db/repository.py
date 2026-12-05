@@ -49,6 +49,11 @@ class ProjectRepository:
     def __init__(self, pool: ConnectionPool) -> None:
         self._pool = pool
 
+    def check_connection(self) -> None:
+        """Проверяет доступность БД (``SELECT 1``); при сбое бросает исключение."""
+        with self._pool.connection() as conn:
+            conn.execute("SELECT 1")
+
     def ensure_schema(self) -> None:
         """Применяет schema.sql (схема идемпотентна)."""
         sql = (files("agentic_design_group.db") / "schema.sql").read_text(

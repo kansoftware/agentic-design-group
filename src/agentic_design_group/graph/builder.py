@@ -15,6 +15,7 @@ from agentic_design_group.graph.routing import (
     critique_node_name,
     route_after_analysis,
     route_after_synthesis,
+    route_at_round_start,
 )
 
 
@@ -23,7 +24,8 @@ def build_graph(
 ) -> CompiledStateGraph[ProjectState, Any, Any, Any]:
     """Собирает граф «один запуск = один раунд» без чекпоинтера и прерываний.
 
-    START -> start_round -> analyze_* (параллельно) -> analysis_done
+    START -> start_round -> analyze_* (параллельно) | timeout (бюджет исчерпан)
+    -> analysis_done
     -> critique_* (параллельно, если включены дебаты) -> synthesize
     -> doc_gen | timeout -> doc_gen | END.
     """
@@ -48,8 +50,17 @@ def build_graph(
         )
 
     builder.add_edge(START, "start_round")
-    for name in analysis_names:
-        builder.add_edge("start_round", name)
+
+    def at_round_start(state: ProjectState) -> list[str]:
+        route = route_at_round_start(state, cfg)
+        return [route] if isinstance(route, str) else route
+
+    # Бюджет исчерпан -> timeout (анализ пропускается); иначе 4 агента анализа
+    builder.add_conditional_edges(
+        "start_round",
+        at_round_start,
+        {name: name for name in [*analysis_names, "timeout"]},
+    )
     # Список в add_edge - соединение: analysis_done ждёт всех четырёх агентов
     builder.add_edge(analysis_names, "analysis_done")
 

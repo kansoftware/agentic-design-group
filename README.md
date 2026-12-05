@@ -158,7 +158,7 @@ streamlit run src/agentic_design_group/ui/app.py
 1. **Линтинг и форматирование**:
    ```bash
    ruff check .
-   ruff format --check src tests
+   ruff format --check .
    ```
 2. **Статическая типизация** (пакет задан в настройках `[tool.mypy]`, аргументы не нужны):
    ```bash

@@ -134,6 +134,12 @@ class TestCanStartRound:
         assert can_start_round(state, "", [Answer("Q-1", "ответ", False)])
         assert can_start_round(state, "", [Answer("Q-1", "", True)])
 
+    def test_last_error_blocks_new_input(self) -> None:
+        """После ошибки раунда доступен только повтор, а не новый ввод."""
+        state = state_with_questions(last_error="сбой")
+        assert not can_start_round(state, "комментарий", [])
+        assert not can_start_round(state, "", [Answer("Q-1", "ответ", False)])
+
     def test_completed_phase_blocks_round(self) -> None:
         state = state_with_questions(current_phase="completed")
         assert not can_start_round(state, "комментарий", [])

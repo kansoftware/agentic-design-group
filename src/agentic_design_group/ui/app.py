@@ -102,7 +102,10 @@ def render_sidebar(repository: ProjectRepository | None) -> None:
 
         st.divider()
         st.header("Управление проектом")
-        # Ключ зависит от проекта: при загрузке другого проекта поле обновится
+        # Ключ зависит от проекта: при загрузке другого проекта поле обновится.
+        # Осознанное исключение из правила «состояние меняется после успеха
+        # раунда»: правка названия применяется сразу и сохраняется со
+        # следующим сохранением или раундом.
         state.title = st.text_input(
             "Название проекта", value=state.title, key=f"title_{state.project_id}"
         )
@@ -270,7 +273,11 @@ def render_controls(
         st.success("Проект завершён: итоговое ТЗ сформировано.")
 
     blocked = graph is None or state.current_phase == "completed"
-    start = st.button("Запустить итерацию обсуждения", disabled=blocked)
+    # После ошибки раунда предлагается только повтор: ввод уже в состоянии
+    start = st.button(
+        "Запустить итерацию обсуждения",
+        disabled=blocked or bool(state.last_error),
+    )
     retry = bool(state.last_error) and st.button("Повторить раунд", disabled=blocked)
 
     if graph is None or not (start or retry):

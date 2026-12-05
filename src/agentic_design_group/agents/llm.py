@@ -72,16 +72,20 @@ class OpenRouterClient:
     """Реализация LLMClient через ChatOpenAI, настроенный на OpenRouter.
 
     Повторы и тайм-ауты делает сам SDK (`max_retries`, `timeout`), а число
-    параллельных запросов ограничивает семафор. Семафор создаётся для
-    каждого запущенного цикла событий: Streamlit вызывает `asyncio.run`
-    на каждый rerun, а семафор нельзя переиспользовать между циклами.
+    параллельных запросов ограничивает семафор. Семафор и модели `ChatOpenAI`
+    создаются для каждого запущенного цикла событий: Streamlit вызывает
+    `asyncio.run` на каждый rerun, а семафор и асинхронный httpx-клиент
+    модели привязаны к первому циклу и после его закрытия не работают
+    ("Event loop is closed").
     """
 
     def __init__(self, config: AppConfig) -> None:
         self._config = config
         # Ключ проверяем сразу, чтобы ошибка проявилась при создании клиента
         self._api_key = SecretStr(config.require_api_key())
-        self._models: dict[tuple[LLMTier, int], ChatOpenAI] = {}
+        self._models: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[tuple[LLMTier, int], ChatOpenAI]
+        ] = weakref.WeakKeyDictionary()
         self._semaphores: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, asyncio.Semaphore
         ] = weakref.WeakKeyDictionary()
@@ -96,11 +100,17 @@ class OpenRouterClient:
         return semaphore
 
     def _model(self, tier: LLMTier, max_tokens: int | None = None) -> ChatOpenAI:
-        """Возвращает (с кэшированием) модель для уровня и лимита токенов."""
+        """Возвращает модель для уровня и лимита токенов.
+
+        Кэш ведётся отдельно для каждого запущенного цикла событий, поэтому
+        метод вызывается только из корутин.
+        """
         config = self._config
         limit = max_tokens or config.LLM_DEFAULT_MAX_TOKENS
         key = (tier, limit)
-        model = self._models.get(key)
+        loop = asyncio.get_running_loop()
+        models = self._models.setdefault(loop, {})
+        model = models.get(key)
         if model is None:
             model = ChatOpenAI(
                 model=config.PM_LLM_MODEL if tier == "pm" else config.DEFAULT_LLM_MODEL,
@@ -115,7 +125,7 @@ class OpenRouterClient:
                     "X-Title": "Agentic Design Group MVP",
                 },
             )
-            self._models[key] = model
+            models[key] = model
         return model
 
     async def structured[T: BaseModel](

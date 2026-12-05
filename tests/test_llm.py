@@ -1,13 +1,17 @@
 """Тесты LLM-клиента: утилиты, OpenRouterClient и FakeLLMClient."""
 
 import asyncio
+import json
 import logging
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from pydantic import BaseModel
 
+from agentic_design_group.agents import llm as llm_module
 from agentic_design_group.agents.llm import (
     LLMClient,
     LLMOutputError,
@@ -138,7 +142,7 @@ class TestOpenRouterClient:
         with pytest.raises(ValueError):
             OpenRouterClient(AppConfig(_env_file=None))  # type: ignore[call-arg]
 
-    def test_model_cache_and_tiers(self) -> None:
+    async def test_model_cache_and_tiers(self) -> None:
         config = make_config(PM_LLM_MODEL="pm-model", DEFAULT_LLM_MODEL="agent-model")
         client = OpenRouterClient(config)
         pm = client._model("pm", 100)
@@ -150,10 +154,92 @@ class TestOpenRouterClient:
         assert pm.max_retries == config.LLM_MAX_RETRIES
         assert pm.max_tokens == 100
 
-    def test_default_max_tokens(self) -> None:
+    async def test_default_max_tokens(self) -> None:
         config = make_config()
         client = OpenRouterClient(config)
         assert client._model("agent").max_tokens == config.LLM_DEFAULT_MAX_TOKENS
+
+    def test_models_are_created_per_event_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Модель не переиспользуется между циклами, а внутри цикла - да."""
+        created: list[object] = []
+
+        def fake_chat_openai(**kwargs: Any) -> object:
+            model = object()
+            created.append(model)
+            return model
+
+        monkeypatch.setattr(llm_module, "ChatOpenAI", fake_chat_openai)
+        client = OpenRouterClient(make_config())
+
+        async def get_models() -> tuple[object, object]:
+            return client._model("agent", 100), client._model("agent", 100)
+
+        first_a, first_b = asyncio.run(get_models())
+        second_a, second_b = asyncio.run(get_models())
+
+        assert first_a is first_b
+        assert second_a is second_b
+        assert first_a is not second_a
+        assert len(created) == 2
+
+    def test_real_http_in_two_consecutive_loops(self) -> None:
+        """Один клиент работает в нескольких asyncio.run подряд (локальный сервер)."""
+        body = json.dumps(
+            {
+                "id": "x",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "привет"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+        ).encode()
+
+        class Handler(BaseHTTPRequestHandler):
+            # keep-alive: соединение остаётся в пуле httpx, привязанном к циклу
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self) -> None:  # noqa: N802 - имя задано http.server
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return None
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = OpenRouterClient(
+                make_config(
+                    OPENROUTER_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
+                    LLM_MAX_RETRIES=0,
+                )
+            )
+            for _ in range(2):
+                result = asyncio.run(client.text("agent", MESSAGES))
+                assert result.value == "привет"
+                assert result.tokens == 2
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
     async def test_text_strips_think(self) -> None:
         client = OpenRouterClient(make_config())
@@ -226,7 +312,7 @@ class TestOpenRouterClient:
 
     @pytest.mark.parametrize("method", ["json_schema", "function_calling"])
     @pytest.mark.parametrize("schema", [AgentOutput, SynthesisOutput])
-    def test_real_schemas_build_structured_runnable(
+    async def test_real_schemas_build_structured_runnable(
         self, schema: type[BaseModel], method: str
     ) -> None:
         """LLM-схемы совместимы со строгим режимом (офлайн-сборка раннабла)."""

@@ -13,7 +13,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 import agentic_design_group.ui.app as app_module
-from agentic_design_group.core.state import ProjectState
+from agentic_design_group.core.state import OpenQuestion, ProjectState
 from agentic_design_group.db.repository import ProjectSummary
 from agentic_design_group.graph.builder import build_graph
 from agentic_design_group.ui import resources
@@ -168,6 +168,115 @@ def test_failed_round_keeps_session_state(
     assert state.last_error is not None
     assert any("сбой синтеза" in e.value for e in at.error)
     assert any(b.label == "Повторить раунд" for b in at.button)
+
+
+def test_retry_after_failure_does_not_duplicate_user_input(
+    repository: FakeRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts: list[int] = []
+
+    def flaky_synthesis(messages: Any) -> Any:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("сбой синтеза")
+        return synthesis()
+
+    compiled = build_graph(make_client(synth=flaky_synthesis), make_config())
+    monkeypatch.setattr(resources, "get_graph", lambda: compiled)
+
+    at = run_app()
+    at.text_area[0].set_value("Идея")
+    at.button[_index(at, START_BUTTON)].click().run()
+
+    # После ошибки: запуск отключён, предлагается только повтор
+    assert not at.exception
+    assert at.session_state["project_state"].last_error
+    assert at.button[_index(at, START_BUTTON)].disabled
+    assert not at.button[_index(at, "Повторить раунд")].disabled
+
+    at.button[_index(at, "Повторить раунд")].click().run()
+
+    assert not at.exception
+    state: ProjectState = at.session_state["project_state"]
+    assert state.clarification_round == 1
+    assert state.last_error is None
+    assert [u.text for u in state.user_inputs] == ["Идея"]
+    assert not any(b.label == "Повторить раунд" for b in at.button)
+    assert len(attempts) == 2
+
+
+def test_answering_question_marks_it_answered(
+    repository: FakeRepository, graph: None
+) -> None:
+    seeded = ProjectState(
+        project_id="p1",
+        title="Проект",
+        clarification_round=1,
+        open_questions=[
+            OpenQuestion(
+                id="Q-1",
+                question="Платформа?",
+                options=["web", "mobile"],
+                asked_by="PM",
+            ),
+            OpenQuestion(id="Q-2", question="Бюджет?", asked_by="PM"),
+        ],
+    )
+    at = AppTest.from_file(APP_PATH, default_timeout=30)
+    at.session_state["project_state"] = seeded
+    at.run()
+    assert not at.exception
+
+    at.radio(key="choice_Q-1").set_value("mobile")
+    at.text_input(key="custom_Q-2").set_value("100 тысяч")
+    at.button[_index(at, START_BUTTON)].click().run()
+
+    assert not at.exception
+    round_input = repository.saved[0]
+    answers = {q.id: (q.status, q.user_answer) for q in round_input.open_questions}
+    assert answers == {"Q-1": ("answered", "mobile"), "Q-2": ("answered", "100 тысяч")}
+    assert at.session_state["project_state"].clarification_round == 2
+
+
+def test_skipping_question_marks_it_skipped(
+    repository: FakeRepository, graph: None
+) -> None:
+    seeded = ProjectState(
+        project_id="p1",
+        title="Проект",
+        clarification_round=1,
+        open_questions=[OpenQuestion(id="Q-1", question="Бюджет?", asked_by="PM")],
+    )
+    at = AppTest.from_file(APP_PATH, default_timeout=30)
+    at.session_state["project_state"] = seeded
+    at.run()
+
+    at.checkbox(key="skip_Q-1").check()
+    at.button[_index(at, START_BUTTON)].click().run()
+
+    assert not at.exception
+    assert repository.saved[0].open_questions[0].status == "skipped"
+
+
+def test_download_button_for_generated_docs(
+    repository: FakeRepository, graph: None
+) -> None:
+    seeded = ProjectState(
+        project_id="p1",
+        title="Проект",
+        clarification_round=3,
+        current_phase="completed",
+        generated_docs={"PRD.md": "# ТЗ"},
+    )
+    at = AppTest.from_file(APP_PATH, default_timeout=30)
+    at.session_state["project_state"] = seeded
+    at.run()
+
+    assert not at.exception
+    assert [b.label for b in at.download_button] == ["📥 Скачать PRD.md"]
+    assert any("PRD.md" in e.label for e in at.expander)
+    # Запуск раунда для завершённого проекта отключён
+    assert at.button[_index(at, START_BUTTON)].disabled
 
 
 def test_saved_projects_are_listed(repository: FakeRepository, graph: None) -> None:

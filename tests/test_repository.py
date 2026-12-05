@@ -198,6 +198,25 @@ class TestListAndDeleteWithFakePool:
 # ---------- CLI ----------
 
 
+class ClosablePool(FakePool):
+    """Фейковый пул с close(); connection() может бросать заданную ошибку."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        super().__init__()
+        self.closed = 0
+        self._error = error
+
+    @contextmanager
+    def connection(self) -> Iterator[FakeConnection]:
+        if self._error is not None:
+            raise self._error
+        with super().connection() as conn:
+            yield conn
+
+    def close(self) -> None:
+        self.closed += 1
+
+
 class TestCli:
     def test_main_exits_on_operational_error(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -214,29 +233,31 @@ class TestCli:
     def test_main_exits_on_pool_timeout_and_closes_pool(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        closed: list[bool] = []
-
-        class TimeoutPool:
-            @contextmanager
-            def connection(self) -> Iterator[None]:
-                raise PoolTimeout("таймаут")
-                yield
-
-            def close(self) -> None:
-                closed.append(True)
-
-        monkeypatch.setattr(cli, "create_pool", lambda *a, **k: TimeoutPool())
+        pool = ClosablePool(PoolTimeout("таймаут"))
+        monkeypatch.setattr(cli, "create_pool", lambda *a, **k: pool)
         with pytest.raises(SystemExit) as exc:
             cli.main()
         assert exc.value.code == 1
-        assert closed == [True]
+        assert pool.closed == 1
 
-    def test_main_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        pool = FakePool()
-        pool.close = lambda: None  # type: ignore[attr-defined]
+    def test_main_exits_on_generic_psycopg_error(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        error = psycopg.errors.InsufficientPrivilege("нет прав")
+        pool = ClosablePool(error)
+        monkeypatch.setattr(cli, "create_pool", lambda *a, **k: pool)
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
+        assert "нет прав" in caplog.text
+        assert pool.closed == 1
+
+    def test_main_success_closes_pool(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        pool = ClosablePool()
         monkeypatch.setattr(cli, "create_pool", lambda *a, **k: pool)
         cli.main()
         assert "CREATE TABLE IF NOT EXISTS projects" in pool.events[0][1]
+        assert pool.closed == 1
 
 
 # ---------- Тесты с реальной БД ----------
@@ -253,26 +274,34 @@ def db_pool() -> Iterator[ConnectionPool]:
 
 
 @pytest.fixture
-def repo(db_pool: ConnectionPool) -> Iterator[ProjectRepository]:
+def created_ids() -> list[str]:
+    """Идентификаторы проектов, созданных тестом (удаляются после теста)."""
+    return []
+
+
+@pytest.fixture
+def repo(
+    db_pool: ConnectionPool, created_ids: list[str]
+) -> Iterator[ProjectRepository]:
     repository = ProjectRepository(db_pool)
-    created: list[str] = []
-    repository.created = created  # type: ignore[attr-defined]
     yield repository
-    for pid in created:
+    for pid in created_ids:
         repository.delete(pid)
 
 
-def _new_state(repo: ProjectRepository, **kwargs: Any) -> ProjectState:
+def _new_state(created_ids: list[str], **kwargs: Any) -> ProjectState:
     state = make_state(**kwargs)
-    repo.created.append(state.project_id)  # type: ignore[attr-defined]
+    created_ids.append(state.project_id)
     return state
 
 
 @pytest.mark.db
 class TestRepositoryDb:
-    def test_save_and_load_latest(self, repo: ProjectRepository) -> None:
+    def test_save_and_load_latest(
+        self, repo: ProjectRepository, created_ids: list[str]
+    ) -> None:
         state = _new_state(
-            repo,
+            created_ids,
             clarification_round=1,
             user_inputs=[UserInput(round=1, text="идея")],
         )
@@ -288,12 +317,18 @@ class TestRepositoryDb:
         assert loaded.title == "Новое имя"
         assert loaded.user_inputs[0].text == "идея"
 
+    def test_ensure_schema_is_idempotent(self, repo: ProjectRepository) -> None:
+        repo.ensure_schema()
+        repo.ensure_schema()
+
     def test_load_missing_returns_none(self, repo: ProjectRepository) -> None:
         assert repo.load_latest(str(uuid.uuid4())) is None
 
-    def test_list_projects_ordered(self, repo: ProjectRepository) -> None:
-        first = _new_state(repo, title="Первый")
-        second = _new_state(repo, title="Второй")
+    def test_list_projects_ordered(
+        self, repo: ProjectRepository, created_ids: list[str]
+    ) -> None:
+        first = _new_state(created_ids, title="Первый")
+        second = _new_state(created_ids, title="Второй")
         repo.save(first)
         repo.save(second)
         repo.save(first)
@@ -302,8 +337,10 @@ class TestRepositoryDb:
 
         assert ids.index(first.project_id) < ids.index(second.project_id)
 
-    def test_delete_cascades_snapshots(self, repo: ProjectRepository) -> None:
-        state = _new_state(repo)
+    def test_delete_cascades_snapshots(
+        self, repo: ProjectRepository, created_ids: list[str]
+    ) -> None:
+        state = _new_state(created_ids)
         repo.save(state)
         repo.delete(state.project_id)
 

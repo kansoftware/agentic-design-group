@@ -29,8 +29,8 @@ class ProjectSummary:
 def create_pool(
     url: str,
     *,
-    min_size: int = 1,
-    max_size: int = 10,
+    min_size: int = 0,
+    max_size: int = 5,
     timeout: float = 10.0,
 ) -> ConnectionPool:
     """Создаёт и открывает синхронный пул соединений."""

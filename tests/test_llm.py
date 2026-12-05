@@ -1,0 +1,279 @@
+"""Тесты LLM-клиента: утилиты, OpenRouterClient и FakeLLMClient."""
+
+import asyncio
+import logging
+from typing import Any
+
+import pytest
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from pydantic import BaseModel
+
+from agentic_design_group.agents.llm import (
+    LLMClient,
+    LLMOutputError,
+    LLMResult,
+    OpenRouterClient,
+    extract_tokens,
+    strip_think,
+)
+from agentic_design_group.core.config import AppConfig
+from agentic_design_group.core.schemas import AgentOutput, SynthesisOutput
+from tests.fakes import FakeLLMClient
+
+
+class Answer(BaseModel):
+    """Простая схема для проверки структурированного вывода."""
+
+    text: str
+
+
+def make_config(**kwargs: Any) -> AppConfig:
+    """Конфигурация без чтения .env и с тестовым ключом."""
+    return AppConfig(OPENROUTER_API_KEY="k", _env_file=None, **kwargs)  # type: ignore[call-arg,arg-type]
+
+
+class FakeStructured:
+    """Подмена результата with_structured_output (Runnable)."""
+
+    def __init__(self, owner: "FakeModel") -> None:
+        self.owner = owner
+
+    async def ainvoke(self, messages: Any) -> dict[str, Any]:
+        await self.owner.step()
+        return self.owner.structured_result
+
+
+class FakeModel:
+    """Подмена ChatOpenAI: считает одновременные вызовы, спит и отвечает."""
+
+    def __init__(self, delay: float = 0.0) -> None:
+        self.delay = delay
+        self.active = 0
+        self.peak = 0
+        self.content: Any = "ответ"
+        self.structured_result: dict[str, Any] = {
+            "raw": AIMessage(content="", usage_metadata=_usage(7)),
+            "parsed": Answer(text="ok"),
+            "parsing_error": None,
+        }
+        self.structured_kwargs: dict[str, Any] = {}
+
+    async def step(self) -> None:
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        try:
+            await asyncio.sleep(self.delay)
+        finally:
+            self.active -= 1
+
+    async def ainvoke(self, messages: Any) -> AIMessage:
+        await self.step()
+        return AIMessage(content=self.content, usage_metadata=_usage(5))
+
+    def with_structured_output(self, schema: Any, **kwargs: Any) -> FakeStructured:
+        self.structured_kwargs = {"schema": schema, **kwargs}
+        return FakeStructured(self)
+
+
+def _usage(total: int) -> Any:
+    return {"input_tokens": total - 1, "output_tokens": 1, "total_tokens": total}
+
+
+def patch_model(client: OpenRouterClient, model: FakeModel) -> None:
+    """Подменяет фабрику моделей клиента."""
+    client._model = lambda tier, max_tokens=None: model  # type: ignore[method-assign,assignment,return-value]
+
+
+MESSAGES: list[BaseMessage] = [HumanMessage(content="привет")]
+
+
+class TestStripThink:
+    def test_without_block(self) -> None:
+        assert strip_think("просто текст") == "просто текст"
+
+    def test_single_block(self) -> None:
+        assert strip_think("<think>размышляю</think>Ответ") == "Ответ"
+
+    def test_multiple_and_multiline(self) -> None:
+        text = "<think>a\nb</think>Один <think>c</think>Два"
+        assert strip_think(text) == "Один Два"
+
+    def test_logs_reasoning_at_debug(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.DEBUG):
+            strip_think("<think>секрет</think>x")
+        assert any("секрет" in r.message for r in caplog.records)
+        assert all(r.levelno == logging.DEBUG for r in caplog.records)
+
+    def test_no_warning_without_reasoning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.DEBUG):
+            strip_think("текст")
+        assert not caplog.records
+
+
+class TestExtractTokens:
+    def test_with_usage(self) -> None:
+        assert extract_tokens(AIMessage(content="x", usage_metadata=_usage(42))) == 42
+
+    def test_without_usage(self) -> None:
+        assert extract_tokens(AIMessage(content="x")) == 0
+
+    def test_non_ai_message(self) -> None:
+        assert extract_tokens(HumanMessage(content="x")) == 0
+
+
+class TestOpenRouterClient:
+    def test_requires_api_key(self) -> None:
+        with pytest.raises(ValueError):
+            OpenRouterClient(AppConfig(_env_file=None))  # type: ignore[call-arg]
+
+    def test_model_cache_and_tiers(self) -> None:
+        config = make_config(PM_LLM_MODEL="pm-model", DEFAULT_LLM_MODEL="agent-model")
+        client = OpenRouterClient(config)
+        pm = client._model("pm", 100)
+        assert pm is client._model("pm", 100)
+        assert pm is not client._model("pm", 200)
+        assert pm is not client._model("agent", 100)
+        assert pm.model_name == "pm-model"
+        assert client._model("agent", 100).model_name == "agent-model"
+        assert pm.max_retries == config.LLM_MAX_RETRIES
+        assert pm.max_tokens == 100
+
+    def test_default_max_tokens(self) -> None:
+        config = make_config()
+        client = OpenRouterClient(config)
+        assert client._model("agent").max_tokens == config.LLM_DEFAULT_MAX_TOKENS
+
+    async def test_text_strips_think(self) -> None:
+        client = OpenRouterClient(make_config())
+        model = FakeModel()
+        model.content = "<think>мысли</think>Готово"
+        patch_model(client, model)
+        result = await client.text("agent", MESSAGES)
+        assert result == LLMResult(value="Готово", tokens=5)
+
+    async def test_structured_ok(self) -> None:
+        client = OpenRouterClient(make_config(LLM_STRUCTURED_METHOD="function_calling"))
+        model = FakeModel()
+        patch_model(client, model)
+        result = await client.structured("agent", Answer, MESSAGES)
+        assert result.value == Answer(text="ok")
+        assert result.tokens == 7
+        assert model.structured_kwargs == {
+            "schema": Answer,
+            "method": "function_calling",
+            "include_raw": True,
+        }
+
+    async def test_structured_parsing_error(self) -> None:
+        client = OpenRouterClient(make_config())
+        model = FakeModel()
+        model.structured_result = {
+            "raw": AIMessage(content="плохо"),
+            "parsed": None,
+            "parsing_error": ValueError("битый JSON"),
+        }
+        patch_model(client, model)
+        with pytest.raises(LLMOutputError, match="битый JSON"):
+            await client.structured("agent", Answer, MESSAGES)
+
+    async def test_structured_parsed_none_without_error(self) -> None:
+        client = OpenRouterClient(make_config())
+        model = FakeModel()
+        model.structured_result = {
+            "raw": AIMessage(content=""),
+            "parsed": None,
+            "parsing_error": None,
+        }
+        patch_model(client, model)
+        with pytest.raises(LLMOutputError):
+            await client.structured("agent", Answer, MESSAGES)
+
+    async def test_semaphore_limits_concurrency(self) -> None:
+        client = OpenRouterClient(make_config(LLM_MAX_CONCURRENCY=2))
+        model = FakeModel(delay=0.02)
+        patch_model(client, model)
+        await asyncio.gather(*(client.text("agent", MESSAGES) for _ in range(6)))
+        assert model.peak == 2
+
+    def test_same_client_in_consecutive_event_loops(self) -> None:
+        """Семафор привязан к циклу: повторный asyncio.run не падает."""
+        client = OpenRouterClient(make_config(LLM_MAX_CONCURRENCY=1))
+        model = FakeModel(delay=0.001)
+        patch_model(client, model)
+
+        async def run() -> list[LLMResult[str]]:
+            return list(
+                await asyncio.gather(
+                    *(client.text("agent", MESSAGES) for _ in range(3))
+                )
+            )
+
+        assert len(asyncio.run(run())) == 3
+        assert len(asyncio.run(run())) == 3
+        assert model.peak == 1
+
+    @pytest.mark.parametrize("method", ["json_schema", "function_calling"])
+    @pytest.mark.parametrize("schema", [AgentOutput, SynthesisOutput])
+    def test_real_schemas_build_structured_runnable(
+        self, schema: type[BaseModel], method: str
+    ) -> None:
+        """LLM-схемы совместимы со строгим режимом (офлайн-сборка раннабла)."""
+        client = OpenRouterClient(make_config())
+        runnable = client._model("agent").with_structured_output(
+            schema,
+            method=method,  # type: ignore[arg-type]
+            include_raw=True,
+        )
+        assert runnable is not None
+
+
+class TestFakeLLMClient:
+    def test_satisfies_protocol(self) -> None:
+        client: LLMClient = FakeLLMClient(responses={})
+        assert client is not None
+
+    async def test_value_callable_and_records_calls(self) -> None:
+        fake = FakeLLMClient(
+            responses={
+                ("agent", Answer): lambda msgs: Answer(text=str(msgs[0].content)),
+                ("pm", str): "# PRD",
+            }
+        )
+        a = await fake.structured("agent", Answer, MESSAGES)
+        t = await fake.text("pm", MESSAGES)
+        assert a.value == Answer(text="привет")
+        assert t.value == "# PRD"
+        assert a.tokens == t.tokens == 100
+        assert [(c.tier, c.schema) for c in fake.calls] == [
+            ("agent", Answer),
+            ("pm", str),
+        ]
+        assert fake.calls[0].messages == MESSAGES
+        assert fake.count("agent", Answer) == 1
+        assert fake.count("pm", str) == 1
+        assert fake.count("pm", Answer) == 0
+
+    async def test_exception_is_raised_and_call_recorded(self) -> None:
+        fake = FakeLLMClient(responses={("agent", Answer): LLMOutputError("плохо")})
+        with pytest.raises(LLMOutputError):
+            await fake.structured("agent", Answer, MESSAGES)
+        assert fake.count("agent", Answer) == 1
+
+    async def test_missing_response_raises(self) -> None:
+        fake = FakeLLMClient(responses={})
+        with pytest.raises(KeyError):
+            await fake.text("pm", MESSAGES)
+
+    async def test_callable_may_raise_per_call(self) -> None:
+        def respond(msgs: Any) -> Answer:
+            raise LLMOutputError("x")
+
+        fake = FakeLLMClient(responses={("agent", Answer): respond})
+        with pytest.raises(LLMOutputError):
+            await fake.structured("agent", Answer, MESSAGES)
+
+    async def test_custom_tokens(self) -> None:
+        fake = FakeLLMClient(responses={("pm", str): "x"}, tokens_per_call=7)
+        assert (await fake.text("pm", MESSAGES)).tokens == 7

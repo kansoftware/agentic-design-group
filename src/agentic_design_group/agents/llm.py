@@ -1,25 +1,150 @@
+"""LLM-клиент поверх OpenRouter: протокол, реализация, утилиты."""
+
+import asyncio
+import logging
+import re
+import weakref
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+
+from langchain_core.messages import AIMessage, BaseMessage
 from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, SecretStr
 
-from agentic_design_group.core.config import get_config
+from agentic_design_group.core.config import AppConfig
+
+logger = logging.getLogger(__name__)
+
+# Уровень модели: "pm" - сильная модель (синтез, ТЗ), "agent" - быстрая
+Tier = Literal["pm", "agent"]
+
+_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
 
-def get_llm(is_pm: bool = False, max_tokens: int | None = None):
+class LLMOutputError(Exception):
+    """Модель вернула ответ, который не удалось разобрать в нужную схему."""
+
+
+@dataclass(frozen=True)
+class LLMResult[T]:
+    """Результат вызова LLM: значение и число потраченных токенов."""
+
+    value: T
+    tokens: int
+
+
+class LLMClient(Protocol):
+    """Интерфейс LLM-клиента, от которого зависят узлы графа."""
+
+    async def structured[T: BaseModel](
+        self, tier: Tier, schema: type[T], messages: Sequence[BaseMessage]
+    ) -> LLMResult[T]:
+        """Вызов со структурированным выводом по pydantic-схеме."""
+        ...
+
+    async def text(self, tier: Tier, messages: Sequence[BaseMessage]) -> LLMResult[str]:
+        """Вызов с текстовым ответом."""
+        ...
+
+
+def strip_think(text: str) -> str:
+    """Удаляет блоки `<think>...</think>`; рассуждения пишет в лог (DEBUG)."""
+    for reasoning in _THINK_RE.findall(text):
+        logger.debug("Рассуждения модели: %s", reasoning.strip())
+    return _THINK_RE.sub("", text).strip()
+
+
+def extract_tokens(message: BaseMessage) -> int:
+    """Возвращает суммарное число токенов из usage_metadata (или 0)."""
+    if not isinstance(message, AIMessage) or message.usage_metadata is None:
+        return 0
+    return int(message.usage_metadata.get("total_tokens", 0))
+
+
+class OpenRouterClient:
+    """Реализация LLMClient через ChatOpenAI, настроенный на OpenRouter.
+
+    Повторы и тайм-ауты делает сам SDK (`max_retries`, `timeout`), а число
+    параллельных запросов ограничивает семафор. Семафор создаётся для
+    каждого запущенного цикла событий: Streamlit вызывает `asyncio.run`
+    на каждый rerun, а семафор нельзя переиспользовать между циклами.
     """
-    Создание экземпляра ChatOpenAI, настроенного на OpenRouter.
-    Если is_pm=True, используется модель Pro, иначе Flash.
-    """
-    config = get_config()
-    model_name = config.PM_LLM_MODEL if is_pm else config.DEFAULT_LLM_MODEL
-    
-    return ChatOpenAI(
-        model=model_name,
-        api_key=config.require_api_key(),
-        base_url="https://openrouter.ai/api/v1",
-        temperature=0.3, # Низкая температура для более детерминированных ответов
-        max_tokens=max_tokens or config.LLM_DEFAULT_MAX_TOKENS, # type: ignore[call-arg]
-        # Добавляем заголовки для OpenRouter (опционально, но полезно)
-        default_headers={
-            "HTTP-Referer": "https://github.com/agentic-design-group",
-            "X-Title": "Agentic Design Group MVP"
-        }
-    )
+
+    def __init__(self, config: AppConfig) -> None:
+        self._config = config
+        # Ключ проверяем сразу, чтобы ошибка проявилась при создании клиента
+        self._api_key = SecretStr(config.require_api_key())
+        self._models: dict[tuple[Tier, int], ChatOpenAI] = {}
+        self._semaphores: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
+
+    def _semaphore(self) -> asyncio.Semaphore:
+        """Семафор текущего цикла событий (создаётся при первом обращении)."""
+        loop = asyncio.get_running_loop()
+        semaphore = self._semaphores.get(loop)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(self._config.LLM_MAX_CONCURRENCY)
+            self._semaphores[loop] = semaphore
+        return semaphore
+
+    def _model(self, tier: Tier, max_tokens: int | None = None) -> ChatOpenAI:
+        """Возвращает (с кэшированием) модель для уровня и лимита токенов."""
+        config = self._config
+        limit = max_tokens or config.LLM_DEFAULT_MAX_TOKENS
+        key = (tier, limit)
+        model = self._models.get(key)
+        if model is None:
+            model = ChatOpenAI(
+                model=config.PM_LLM_MODEL if tier == "pm" else config.DEFAULT_LLM_MODEL,
+                api_key=self._api_key,
+                base_url=config.OPENROUTER_BASE_URL,
+                temperature=config.LLM_TEMPERATURE,
+                max_completion_tokens=limit,
+                max_retries=config.LLM_MAX_RETRIES,
+                timeout=config.LLM_TIMEOUT,
+                default_headers={
+                    "HTTP-Referer": "https://github.com/agentic-design-group",
+                    "X-Title": "Agentic Design Group MVP",
+                },
+            )
+            self._models[key] = model
+        return model
+
+    async def structured[T: BaseModel](
+        self,
+        tier: Tier,
+        schema: type[T],
+        messages: Sequence[BaseMessage],
+        max_tokens: int | None = None,
+    ) -> LLMResult[T]:
+        """Вызов со структурированным выводом; ошибка разбора -> LLMOutputError."""
+        runnable = self._model(tier, max_tokens).with_structured_output(
+            schema,
+            method=self._config.LLM_STRUCTURED_METHOD,
+            include_raw=True,
+        )
+        async with self._semaphore():
+            result: Any = await runnable.ainvoke(list(messages))
+        parsed = result.get("parsed")
+        if parsed is None:
+            error = result.get("parsing_error")
+            raise LLMOutputError(
+                f"Не удалось разобрать ответ в {schema.__name__}: {error}"
+            ) from (error if isinstance(error, BaseException) else None)
+        return LLMResult(value=parsed, tokens=extract_tokens(result["raw"]))
+
+    async def text(
+        self,
+        tier: Tier,
+        messages: Sequence[BaseMessage],
+        max_tokens: int | None = None,
+    ) -> LLMResult[str]:
+        """Текстовый вызов; блоки `<think>` вырезаются из ответа."""
+        model = self._model(tier, max_tokens)
+        async with self._semaphore():
+            message = await model.ainvoke(list(messages))
+        return LLMResult(
+            value=strip_think(str(message.text)), tokens=extract_tokens(message)
+        )

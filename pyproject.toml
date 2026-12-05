@@ -26,6 +26,9 @@ dev = [
     "mypy",
 ]
 
+[project.scripts]
+agentic-design-init-db = "agentic_design_group.db.cli:main"
+
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"

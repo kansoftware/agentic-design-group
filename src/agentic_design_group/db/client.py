@@ -4,7 +4,7 @@ import pathlib
 import psycopg
 from psycopg_pool import AsyncConnectionPool
 
-from agentic_design_group.core.config import Config
+from agentic_design_group.core.config import get_config
 from agentic_design_group.core.state import ProjectState
 
 # Путь к файлу схемы БД
@@ -33,7 +33,7 @@ async def get_pool():
         
         try:
             _pool = AsyncConnectionPool(
-                conninfo=Config.POSTGRES_URL, 
+                conninfo=get_config().POSTGRES_URL, 
                 min_size=0, 
                 max_size=10,
                 open=False,
@@ -53,7 +53,7 @@ async def setup_database():
     """
     Инициализация таблиц базы данных путем выполнения schema.sql.
     """
-    async with await psycopg.AsyncConnection.connect(Config.POSTGRES_URL) as conn:
+    async with await psycopg.AsyncConnection.connect(get_config().POSTGRES_URL) as conn:
         if not SCHEMA_PATH.exists():
             raise FileNotFoundError(f"Файл схемы не найден: {SCHEMA_PATH}")
         
@@ -70,7 +70,7 @@ async def get_connection():
     pool = await get_pool()
     if pool is None:
         # Fallback на прямое подключение, если пула нет
-        return await psycopg.AsyncConnection.connect(Config.POSTGRES_URL)
+        return await psycopg.AsyncConnection.connect(get_config().POSTGRES_URL)
     return pool.connection()
 
 async def save_project_state(state: ProjectState):

@@ -13,7 +13,7 @@ from agentic_design_group.agents.prompts import (
     FIX_JSON_PROMPT,
     SYNTHESIS_SCHEMA,
 )
-from agentic_design_group.core.config import Config
+from agentic_design_group.core.config import get_config
 from agentic_design_group.core.state import AgentOutput, AgentRole, ProjectState
 
 # Настройка логирования
@@ -29,9 +29,6 @@ async def invoke_llm_with_retry(llm, messages, max_retries=3, delay=2):
     for attempt in range(max_retries):
         try:
             response = await llm.ainvoke(messages)
-            # Тайм-аут после успешного получения ответа
-            if Config.LLM_DELAY > 0:
-                await asyncio.sleep(Config.LLM_DELAY)
             return response
         except Exception as e:
             if attempt == max_retries - 1:
@@ -314,7 +311,7 @@ async def doc_gen_node(state: ProjectState) -> dict:
     docs_dir = pathlib.Path("docs/generated")
     docs_dir.mkdir(parents=True, exist_ok=True)
     
-    llm = get_llm(is_pm=True, max_tokens=Config.LLM_FINAL_MAX_TOKENS)
+    llm = get_llm(is_pm=True, max_tokens=get_config().LLM_FINAL_MAX_TOKENS)
     
     prompt = DOC_GEN_PROMPT.format(
         knowledge_graph=state.knowledge_graph.model_dump_json(indent=2)

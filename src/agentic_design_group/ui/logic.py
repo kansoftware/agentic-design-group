@@ -9,6 +9,7 @@ from typing import Any
 
 from langgraph.graph.state import CompiledStateGraph
 
+from agentic_design_group.agents.llm import LLMClient
 from agentic_design_group.core.state import OpenQuestion, ProjectState, UserInput
 
 # Вариант radio, при выборе которого используется текст из поля ввода
@@ -152,22 +153,29 @@ async def run_round(
     graph: RoundGraph,
     state: ProjectState,
     on_status: Callable[[str], None] | None = None,
+    client: LLMClient | None = None,
 ) -> ProjectState:
     """Выполняет один раунд и возвращает итоговое состояние.
 
     Режим ``updates`` сообщает имена завершённых узлов (в ``on_status``),
     режим ``values`` - полное состояние; берётся последнее.
+    Если передан ``client``, его ресурсы текущего цикла событий освобождаются
+    в ``finally`` (внутри того же ``asyncio.run``, что и сам раунд).
     """
     final: Any = None
-    async for mode, data in graph.astream(state, stream_mode=["updates", "values"]):
-        if mode == "updates":
-            if on_status is None:
-                continue
-            for node_name in data:
-                if not node_name.startswith("__"):
-                    on_status(node_name)
-        elif mode == "values":
-            final = data
+    try:
+        async for mode, data in graph.astream(state, stream_mode=["updates", "values"]):
+            if mode == "updates":
+                if on_status is None:
+                    continue
+                for node_name in data:
+                    if not node_name.startswith("__"):
+                        on_status(node_name)
+            elif mode == "values":
+                final = data
+    finally:
+        if client is not None:
+            await client.aclose()
     if final is None:
         raise RuntimeError("Граф не вернул состояние раунда")
     return ProjectState.model_validate(final)

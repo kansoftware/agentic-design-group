@@ -1,9 +1,15 @@
 """Тесты LLM-клиента: утилиты, OpenRouterClient и FakeLLMClient."""
 
 import asyncio
+import gc
 import json
 import logging
+import os
 import threading
+import time
+import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -137,6 +143,58 @@ class TestExtractTokens:
         assert extract_tokens(HumanMessage(content="x")) == 0
 
 
+def _completion_body() -> bytes:
+    """Минимальный ответ chat.completion в формате OpenAI."""
+    return json.dumps(
+        {
+            "id": "x",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "m",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "привет"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+    ).encode()
+
+
+@contextmanager
+def local_llm_server() -> Iterator[str]:
+    """Локальный HTTP-сервер (keep-alive), отвечающий как OpenAI; даёт base_url."""
+    body = _completion_body()
+
+    class Handler(BaseHTTPRequestHandler):
+        # keep-alive: соединение остаётся в пуле httpx, привязанном к циклу
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:  # noqa: N802 - имя задано http.server
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 class TestOpenRouterClient:
     def test_requires_api_key(self) -> None:
         with pytest.raises(ValueError):
@@ -186,60 +244,84 @@ class TestOpenRouterClient:
 
     def test_real_http_in_two_consecutive_loops(self) -> None:
         """Один клиент работает в нескольких asyncio.run подряд (локальный сервер)."""
-        body = json.dumps(
-            {
-                "id": "x",
-                "object": "chat.completion",
-                "created": 0,
-                "model": "m",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "привет"},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": 1,
-                    "completion_tokens": 1,
-                    "total_tokens": 2,
-                },
-            }
-        ).encode()
-
-        class Handler(BaseHTTPRequestHandler):
-            # keep-alive: соединение остаётся в пуле httpx, привязанном к циклу
-            protocol_version = "HTTP/1.1"
-
-            def do_POST(self) -> None:  # noqa: N802 - имя задано http.server
-                self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format: str, *args: Any) -> None:
-                return None
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
+        with local_llm_server() as base_url:
             client = OpenRouterClient(
-                make_config(
-                    OPENROUTER_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
-                    LLM_MAX_RETRIES=0,
-                )
+                make_config(OPENROUTER_BASE_URL=base_url, LLM_MAX_RETRIES=0)
             )
+
+            async def call() -> LLMResult[str]:
+                try:
+                    return await client.text("agent", MESSAGES)
+                finally:
+                    await client.aclose()
+
             for _ in range(2):
-                result = asyncio.run(client.text("agent", MESSAGES))
+                result = asyncio.run(call())
                 assert result.value == "привет"
                 assert result.tokens == 2
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
+
+    @pytest.mark.skipif(
+        not os.path.isdir("/proc/self/fd"), reason="нужен /proc (Linux)"
+    )
+    def test_aclose_releases_sockets_and_loop_entries(self) -> None:
+        """Регрессия утечки: после раундов с aclose сокеты и циклы не копятся."""
+        with local_llm_server() as base_url:
+            client = OpenRouterClient(
+                make_config(
+                    OPENROUTER_BASE_URL=base_url,
+                    LLM_MAX_RETRIES=0,
+                    LLM_MAX_CONCURRENCY=4,
+                )
+            )
+            loops: list[weakref.ref[asyncio.AbstractEventLoop]] = []
+
+            async def one_round() -> None:
+                loops.append(weakref.ref(asyncio.get_running_loop()))
+                try:
+                    # Параллельных вызовов больше, чем слотов семафора
+                    results = await asyncio.gather(
+                        *(client.text("agent", MESSAGES) for _ in range(10))
+                    )
+                    assert all(r.value == "привет" for r in results)
+                finally:
+                    await client.aclose()
+
+            def open_fds() -> int:
+                # Сервер закрывает свои концы соединений асинхронно
+                time.sleep(0.3)
+                gc.collect()
+                return len(os.listdir("/proc/self/fd"))
+
+            asyncio.run(one_round())  # прогрев (первые импорты, ssl и т.п.)
+            baseline = open_fds()
+            for _ in range(5):
+                asyncio.run(one_round())
+            after = open_fds()
+
+            assert after - baseline <= 2
+            assert len(client._models) == 0
+            assert len(client._semaphores) == 0
+            assert all(ref() is None for ref in loops)
+
+    async def test_aclose_swallows_close_errors(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = OpenRouterClient(make_config())
+        model = client._model("agent")
+
+        async def fail() -> None:
+            raise OSError("сбой закрытия")
+
+        model.root_async_client.close = fail  # type: ignore[method-assign]
+        with caplog.at_level(logging.WARNING):
+            await client.aclose()
+        assert "Не удалось закрыть клиент модели" in caplog.text
+
+    async def test_aclose_is_idempotent_and_client_stays_usable(self) -> None:
+        client = OpenRouterClient(make_config())
+        await client.aclose()
+        await client.aclose()
+        assert client._model("agent") is not None
 
     async def test_text_strips_think(self) -> None:
         client = OpenRouterClient(make_config())

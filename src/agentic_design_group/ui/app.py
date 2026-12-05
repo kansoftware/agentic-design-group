@@ -11,6 +11,7 @@ import uuid
 
 import streamlit as st
 
+from agentic_design_group.agents.llm import LLMClient
 from agentic_design_group.core.config import get_config
 from agentic_design_group.core.state import AgentReport, KnowledgeGraph, ProjectState
 from agentic_design_group.db.repository import ProjectRepository
@@ -71,6 +72,14 @@ def connect_graph() -> tuple[RoundGraph | None, str | None]:
     except Exception as error:  # noqa: BLE001 - ошибка конфигурации не валит страницу
         logger.warning("Граф раунда недоступен", exc_info=True)
         return None, f"{type(error).__name__}: {error}"
+
+
+def connect_client() -> LLMClient | None:
+    """LLM-клиент для освобождения ресурсов после раунда (или ``None``)."""
+    try:
+        return resources.get_client()
+    except Exception:  # noqa: BLE001 - без клиента граф всё равно недоступен
+        return None
 
 
 def save_state(repository: ProjectRepository | None, state: ProjectState) -> bool:
@@ -239,7 +248,9 @@ def execute_round(
 
         try:
             # Репозиторий (синхронный) здесь не используется: только граф
-            result = asyncio.run(run_round(graph, round_input, on_status))
+            result = asyncio.run(
+                run_round(graph, round_input, on_status, connect_client())
+            )
         except Exception as error:  # noqa: BLE001 - сбой графа показываем в UI
             logger.exception("Раунд завершился исключением")
             status.update(label="Раунд завершился ошибкой", state="error")
@@ -266,19 +277,31 @@ def render_controls(
         label, height=150, key=f"comment_{state.project_id}_{state.clarification_round}"
     )
 
-    if state.last_error:
+    completed = state.current_phase == "completed"
+    if state.last_error and completed:
+        # Раунд завершён, но документ собран запасным способом (сбой doc_gen)
+        st.warning(
+            "Итоговое ТЗ сформировано запасным способом (граф знаний без "
+            f"обработки LLM): {state.last_error}"
+        )
+    elif state.last_error:
         st.error(f"Последний раунд завершился с ошибкой: {state.last_error}")
 
-    if state.current_phase == "completed":
+    if completed:
         st.success("Проект завершён: итоговое ТЗ сформировано.")
 
-    blocked = graph is None or state.current_phase == "completed"
+    blocked = graph is None or completed
     # После ошибки раунда предлагается только повтор: ввод уже в состоянии
     start = st.button(
         "Запустить итерацию обсуждения",
         disabled=blocked or bool(state.last_error),
     )
-    retry = bool(state.last_error) and st.button("Повторить раунд", disabled=blocked)
+    # Для завершённого проекта повтор не нужен: документ уже есть
+    retry = (
+        bool(state.last_error)
+        and not completed
+        and st.button("Повторить раунд", disabled=blocked)
+    )
 
     if graph is None or not (start or retry):
         return

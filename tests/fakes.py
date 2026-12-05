@@ -44,6 +44,11 @@ class FakeLLMClient:
         self.responses = responses
         self.tokens_per_call = tokens_per_call
         self.calls: list[Call] = []
+        self.aclose_calls = 0
+
+    async def aclose(self) -> None:
+        """Заглушка освобождения ресурсов: запоминает вызов."""
+        self.aclose_calls += 1
 
     def count(self, tier: LLMTier, schema: type[Any]) -> int:
         """Число вызовов с данным уровнем и схемой."""

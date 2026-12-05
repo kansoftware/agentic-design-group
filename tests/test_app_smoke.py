@@ -279,6 +279,28 @@ def test_download_button_for_generated_docs(
     assert at.button[_index(at, START_BUTTON)].disabled
 
 
+def test_completed_with_fallback_doc_shows_warning_not_error(
+    repository: FakeRepository, graph: None
+) -> None:
+    seeded = ProjectState(
+        project_id="p1",
+        title="Проект",
+        clarification_round=3,
+        current_phase="completed",
+        last_error="Ошибка генерации документа: сбой",
+        generated_docs={"PRD.md": "# запасной"},
+    )
+    at = AppTest.from_file(APP_PATH, default_timeout=30)
+    at.session_state["project_state"] = seeded
+    at.run()
+
+    assert not at.exception
+    assert not at.error
+    assert any("запасным способом" in w.value for w in at.warning)
+    assert [b.label for b in at.download_button] == ["📥 Скачать PRD.md"]
+    assert not any(b.label == "Повторить раунд" for b in at.button)
+
+
 def test_saved_projects_are_listed(repository: FakeRepository, graph: None) -> None:
     repository.projects = [
         ProjectSummary("id-1", "Мой проект", "clarification", datetime.now(UTC))

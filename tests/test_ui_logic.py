@@ -177,6 +177,23 @@ class TestRunRound:
         assert nodes[-1] == "synthesize"
         assert not any(n.startswith("__") for n in nodes)
 
+    async def test_closes_client_in_finally(self) -> None:
+        client = make_client()
+        graph = build_graph(client, make_config())
+        await run_round(graph, make_state(), client=client)
+        assert client.aclose_calls == 1
+
+    async def test_closes_client_when_round_raises(self) -> None:
+        client = make_client()
+        graph = build_graph(client, make_config())
+
+        def boom(node: str) -> None:
+            raise RuntimeError("сбой колбэка")
+
+        with pytest.raises(RuntimeError, match="сбой колбэка"):
+            await run_round(graph, make_state(), boom, client)
+        assert client.aclose_calls == 1
+
     async def test_works_without_status_callback(self) -> None:
         graph = build_graph(make_client(), make_config())
         result = await run_round(graph, make_state())

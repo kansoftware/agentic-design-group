@@ -43,7 +43,7 @@ start_round ─► analyze_pm / analyze_architect / analyze_ux / analyze_qa   (�
 
 #### Условия остановки
 Обсуждение переходит к генерации документа, когда выполнено любое из условий (проверяются после синтеза):
-- `TOKEN_BUDGET` — суммарно использовано не меньше заданного числа токенов;
+- `TOKEN_BUDGET` — суммарно использовано не меньше заданного числа токенов (токены неудачных вызовов LLM в бюджет не засчитываются);
 - `MAX_ROUNDS` — выполнено не меньше заданного числа раундов (при `MAX_ROUNDS=N` последний допустимый раунд — N-й);
 - PM выставил `ready_for_docgen` и нет вопросов в статусе «ожидает ответа».
 
@@ -76,7 +76,6 @@ start_round ─► analyze_pm / analyze_architect / analyze_ux / analyze_qa   (�
 │   ├── ui/             # Веб-интерфейс на базе Streamlit (app.py, logic.py, resources.py)
 │   └── logging_setup.py
 ├── tests/              # Тесты pytest (общие фикстуры и фейковый LLM-клиент: conftest.py, fakes.py)
-├── docs/               # Планы и проектная документация
 ├── pyproject.toml      # Зависимости, скрипты, настройки ruff / mypy / pytest
 └── .env.example        # Шаблон переменных окружения
 ```

@@ -53,6 +53,10 @@ class LLMClient(Protocol):
         """Вызов с текстовым ответом (max_tokens - необязательный лимит)."""
         ...
 
+    async def aclose(self) -> None:
+        """Освобождает ресурсы текущего цикла событий (соединения, семафоры)."""
+        ...
+
 
 def strip_think(text: str) -> str:
     """Удаляет блоки `<think>...</think>`; рассуждения пишет в лог (DEBUG)."""
@@ -89,6 +93,24 @@ class OpenRouterClient:
         self._semaphores: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, asyncio.Semaphore
         ] = weakref.WeakKeyDictionary()
+
+    async def aclose(self) -> None:
+        """Закрывает модели и семафор текущего цикла и убирает их из кэшей.
+
+        Вызывать нужно внутри того же `asyncio.run`, где делались запросы:
+        значения кэшей сильно ссылаются на цикл (транспорты httpx, семафор),
+        поэтому без явной очистки каждый раунд оставлял бы открытые сокеты
+        и закрытые циклы. Клиент остаётся пригодным для следующих циклов.
+        """
+        loop = asyncio.get_running_loop()
+        models = self._models.pop(loop, {})
+        self._semaphores.pop(loop, None)
+        for model in models.values():
+            try:
+                await model.root_async_client.close()
+                model.root_client.close()
+            except Exception:  # noqa: BLE001 - сбой закрытия не должен ронять раунд
+                logger.warning("Не удалось закрыть клиент модели", exc_info=True)
 
     def _semaphore(self) -> asyncio.Semaphore:
         """Семафор текущего цикла событий (создаётся при первом обращении)."""

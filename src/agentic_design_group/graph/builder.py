@@ -1,91 +1,77 @@
-from langgraph.graph import END, StateGraph
+"""Сборка графа одного раунда обсуждения."""
 
+from typing import Any
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+
+from agentic_design_group.agents.llm import LLMClient
+from agentic_design_group.core.config import AppConfig, get_config
 from agentic_design_group.core.state import ProjectState
-from agentic_design_group.graph.nodes import (
-    arch_node,
-    consensus_check,
-    doc_gen_node,
-    fan_out_node,
-    fan_out_router,
-    input_node,
-    iteration_check,
-    pm_node,
-    qa_node,
-    synthesize_node,
-    timeout_node,
-    ux_node,
-    wait_user_node,
+from agentic_design_group.graph.nodes import make_nodes
+from agentic_design_group.graph.routing import (
+    ROLES,
+    analysis_node_name,
+    critique_node_name,
+    route_after_analysis,
+    route_after_synthesis,
 )
 
 
-def build_graph(checkpointer=None):
+def build_graph(
+    client: LLMClient, config: AppConfig | None = None
+) -> CompiledStateGraph[ProjectState, Any, Any, Any]:
+    """Собирает граф «один запуск = один раунд» без чекпоинтера и прерываний.
+
+    START -> start_round -> analyze_* (параллельно) -> analysis_done
+    -> critique_* (параллельно, если включены дебаты) -> synthesize
+    -> doc_gen | timeout -> doc_gen | END.
     """
-    Сборка и компиляция графа состояний.
-    """
-    workflow = StateGraph(ProjectState)
+    cfg = config or get_config()
+    nodes = make_nodes(client, cfg)
 
-    # Регистрация узлов
-    workflow.add_node("input_node", input_node)
-    workflow.add_node("fan_out_node", fan_out_node)
-    workflow.add_node("pm_node", pm_node)
-    workflow.add_node("arch_node", arch_node)
-    workflow.add_node("ux_node", ux_node)
-    workflow.add_node("qa_node", qa_node)
-    workflow.add_node("synthesize_node", synthesize_node)
-    workflow.add_node("wait_user_node", wait_user_node)
-    workflow.add_node("timeout_node", timeout_node)
-    workflow.add_node("doc_gen_node", doc_gen_node)
+    analysis_names = [analysis_node_name(r) for r in ROLES]
+    critique_names = [critique_node_name(r) for r in ROLES]
 
-    # Логика переходов
-    workflow.set_entry_point("input_node")
-    workflow.add_edge("input_node", "fan_out_node")
+    builder = StateGraph(ProjectState)
+    builder.add_node("start_round", nodes.start_round)
+    builder.add_node("analysis_done", nodes.analysis_done)
+    builder.add_node("synthesize", nodes.synthesize)
+    builder.add_node("timeout", nodes.timeout)
+    builder.add_node("doc_gen", nodes.doc_gen)
+    for role in ROLES:
+        builder.add_node(
+            analysis_node_name(role), nodes.make_agent_node(role, "analysis")
+        )
+        builder.add_node(
+            critique_node_name(role), nodes.make_agent_node(role, "critique")
+        )
 
-    # Fan-Out: параллельный запуск
-    # В LangGraph 0.2+ Send используется для map-reduce. 
-    # Если мы хотим просто параллельный запуск фиксированных узлов, 
-    # можно использовать обычные ребра к нескольким узлам.
-    # fan_out_router возвращает список Send, что правильно для динамического запуска.
-    workflow.add_conditional_edges(
-        "fan_out_node",
-        fan_out_router,
-        # Список узлов-адресатов для валидации
-        ["pm_node", "arch_node", "ux_node", "qa_node"]
+    builder.add_edge(START, "start_round")
+    for name in analysis_names:
+        builder.add_edge("start_round", name)
+    # Список в add_edge - соединение: analysis_done ждёт всех четырёх агентов
+    builder.add_edge(analysis_names, "analysis_done")
+
+    def after_analysis(state: ProjectState) -> list[str]:
+        route = route_after_analysis(state, cfg)
+        return [route] if isinstance(route, str) else route
+
+    builder.add_conditional_edges(
+        "analysis_done",
+        after_analysis,
+        {name: name for name in [*critique_names, "synthesize"]},
     )
+    builder.add_edge(critique_names, "synthesize")
 
-    # Fan-In: сбор результатов
-    workflow.add_edge("pm_node", "synthesize_node")
-    workflow.add_edge("arch_node", "synthesize_node")
-    workflow.add_edge("ux_node", "synthesize_node")
-    workflow.add_edge("qa_node", "synthesize_node")
+    def after_synthesis(state: ProjectState) -> str:
+        return route_after_synthesis(state, cfg)
 
-    # Проверка консенсуса и лимита итераций
-    def main_router(state: ProjectState) -> str:
-        # 1. Проверяем консенсус (есть ли вопросы к пользователю)
-        if consensus_check(state) == "ready":
-            return "ready"
-        
-        # 2. Если не готовы, проверяем лимит итераций
-        return iteration_check(state)
-
-    workflow.add_conditional_edges(
-        "synthesize_node",
-        main_router,
-        {
-            "ready": "doc_gen_node",
-            "timeout": "timeout_node",
-            "continue": "wait_user_node"
-        }
+    builder.add_conditional_edges(
+        "synthesize",
+        after_synthesis,
+        {"doc_gen": "doc_gen", "timeout": "timeout", "await_user": END},
     )
-
-    # Цикл диалога: после ожидания пользователя возвращаемся в начало раунда
-    workflow.add_edge("wait_user_node", "fan_out_node")
-    
-    # Точки выхода
-    workflow.add_edge("timeout_node", "doc_gen_node")
-    workflow.add_edge("doc_gen_node", END)
-
-    # Компиляция с прерыванием
-    return workflow.compile(
-        checkpointer=checkpointer,
-        interrupt_before=["wait_user_node"]
-    )
+    builder.add_edge("timeout", "doc_gen")
+    builder.add_edge("doc_gen", END)
+    return builder.compile()

@@ -1,11 +1,22 @@
-from langgraph.graph import StateGraph, END
-from core.state import ProjectState
-from .nodes import (
-    input_node, fan_out_node, fan_out_router,
-    pm_node, arch_node, ux_node, qa_node,
-    synthesize_node, consensus_check, iteration_check,
-    wait_user_node, timeout_node, doc_gen_node
+from langgraph.graph import END, StateGraph
+
+from agentic_design_group.core.state import ProjectState
+from agentic_design_group.graph.nodes import (
+    arch_node,
+    consensus_check,
+    doc_gen_node,
+    fan_out_node,
+    fan_out_router,
+    input_node,
+    iteration_check,
+    pm_node,
+    qa_node,
+    synthesize_node,
+    timeout_node,
+    ux_node,
+    wait_user_node,
 )
+
 
 def build_graph(checkpointer=None):
     """

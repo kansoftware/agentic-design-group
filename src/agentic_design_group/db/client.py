@@ -1,9 +1,11 @@
-import pathlib
 import asyncio
+import pathlib
+
 import psycopg
 from psycopg_pool import AsyncConnectionPool
-from core.config import Config
-from core.state import ProjectState
+
+from agentic_design_group.core.config import Config
+from agentic_design_group.core.state import ProjectState
 
 # Путь к файлу схемы БД
 SCHEMA_PATH = pathlib.Path(__file__).parent / "schema.sql"

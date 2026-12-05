@@ -1,9 +1,15 @@
-import streamlit as st
 import asyncio
 import uuid
-from core.state import ProjectState
-from graph.builder import build_graph
-from db.client import save_project_state, get_all_projects, load_project_state
+
+import streamlit as st
+
+from agentic_design_group.core.state import ProjectState
+from agentic_design_group.db.client import (
+    get_all_projects,
+    load_project_state,
+    save_project_state,
+)
+from agentic_design_group.graph.builder import build_graph
 
 # Настройка страницы Streamlit
 st.set_page_config(page_title="Agentic Design Group", layout="wide")
@@ -73,13 +79,14 @@ with st.sidebar:
                     st.warning("Вы уверены, что хотите удалить этот проект? Это действие нельзя отменить.")
                     if st.button("Да, удалить"):
                         async def delete():
-                            from db.client import delete_project
+                            from agentic_design_group.db.client import delete_project
                             await delete_project(selected_proj)
                         asyncio.run(delete())
                         st.success("Проект удален!")
                         # Сброс состояния после удаления
                         import uuid
-                        from core.state import ProjectState
+
+                        from agentic_design_group.core.state import ProjectState
                         st.session_state.project_state = ProjectState(
                             project_id=str(uuid.uuid4()), 
                             title="Новый проект"

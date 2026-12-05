@@ -1,4 +1,5 @@
-from core.state import ProjectState, AgentOutput, replace_list
+from agentic_design_group.core.state import AgentOutput, ProjectState, replace_list
+
 
 def test_project_state_initialization():
     state = ProjectState(project_id="test", title="Test Project")

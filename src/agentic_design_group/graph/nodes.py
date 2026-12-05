@@ -1,14 +1,20 @@
-import json
-import pathlib
 import asyncio
+import json
 import logging
+import pathlib
 import re
-from langchain_core.messages import BaseMessage, SystemMessage, HumanMessage
-from core.state import ProjectState, AgentOutput, AgentRole
-from agents.prompts import AGENT_PROMPTS, SYNTHESIS_SCHEMA, FIX_JSON_PROMPT
-from agents.llm import get_llm
+
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langgraph.types import Send
-from core.config import Config
+
+from agentic_design_group.agents.llm import get_llm
+from agentic_design_group.agents.prompts import (
+    AGENT_PROMPTS,
+    FIX_JSON_PROMPT,
+    SYNTHESIS_SCHEMA,
+)
+from agentic_design_group.core.config import Config
+from agentic_design_group.core.state import AgentOutput, AgentRole, ProjectState
 
 # Настройка логирования
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -302,7 +308,7 @@ async def doc_gen_node(state: ProjectState) -> dict:
     """
     Узел генерации финальной документации.
     """
-    from agents.prompts import DOC_GEN_PROMPT
+    from agentic_design_group.agents.prompts import DOC_GEN_PROMPT
     
     # Создаем директорию
     docs_dir = pathlib.Path("docs/generated")

@@ -1,5 +1,7 @@
 import pytest
-from graph.builder import build_graph
+
+from agentic_design_group.graph.builder import build_graph
+
 
 def test_graph_compilation():
     try:

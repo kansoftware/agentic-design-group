@@ -1,5 +1,7 @@
 from langchain_openai import ChatOpenAI
-from core.config import Config
+
+from agentic_design_group.core.config import Config
+
 
 def get_llm(is_pm: bool = False, max_tokens: int | None = None):
     """

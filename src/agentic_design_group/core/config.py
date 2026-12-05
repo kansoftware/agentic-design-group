@@ -1,6 +1,8 @@
 from typing import Any
-from pydantic import Field, field_validator, SecretStr
+
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
 
 class AppConfig(BaseSettings):
     """Конфигурация приложения с использованием pydantic-settings."""

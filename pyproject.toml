@@ -3,7 +3,7 @@ name = "agentic-design-group"
 version = "0.1.0"
 description = "Автоматизированный аналитический департамент"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "langchain-core>=0.3.0",
     "langgraph>=0.2.0",
@@ -11,9 +11,8 @@ dependencies = [
     "langchain-mcp-adapters>=0.1.0",
     "pydantic>=2.0.0",
     "psycopg[binary]>=3.0.0",
-    "langgraph-checkpoint-postgres",
+    "psycopg-pool>=3.2",
     "streamlit>=1.35.0",
-    "requests",
     "python-dotenv",
     "pydantic-settings",
 ]
@@ -22,6 +21,7 @@ dependencies = [
 dev = [
     "pytest",
     "pytest-asyncio",
+    "pytest-cov",
     "ruff",
     "mypy",
 ]
@@ -30,5 +30,40 @@ dev = [
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["agents", "core", "db", "graph", "mcp", "ui"]
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"agentic_design_group.db" = ["schema.sql"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "C90", "ASYNC"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["agentic_design_group"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--cov=agentic_design_group --cov-report=term-missing --cov-fail-under=80"
+markers = ["db: тесты, требующие работающую PostgreSQL"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+packages = ["agentic_design_group"]
+
+[[tool.mypy.overrides]]
+module = "agentic_design_group.ui.app"
+disallow_untyped_calls = false
+
+[tool.coverage.run]
+omit = ["*/ui/app.py"]

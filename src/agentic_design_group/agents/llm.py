@@ -1,6 +1,7 @@
 """LLM-клиент поверх OpenRouter: протокол, реализация, утилиты."""
 
 import asyncio
+import json
 import logging
 import re
 import weakref
@@ -11,7 +12,7 @@ from typing import Any, Literal, Protocol
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_openai import ChatOpenAI
 from openai import ContentFilterFinishReasonError, LengthFinishReasonError
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, SecretStr, ValidationError
 
 from agentic_design_group.core.config import AppConfig
 
@@ -113,6 +114,59 @@ def _http_error_tokens(error: BaseException) -> int:
     except (AttributeError, ValueError, KeyError, TypeError):
         return 0
     return total if isinstance(total, int) else 0
+
+
+def _clean_response_content(error: BaseException) -> str | None:
+    """Текст ответа из HTTP-ответа в ошибке, если ответ штатный.
+
+    Штатный ответ: ровно один вариант, ``finish_reason == "stop"`` и нет поля
+    ``error`` ни в теле, ни в варианте. Иначе (или если тела нет) - ``None``:
+    ответ с ошибкой провайдера нельзя выдавать за успешный.
+    """
+    response = getattr(error, "response", None)
+    try:
+        body = response.json()  # type: ignore[union-attr]
+        choices = body["choices"]
+        if body.get("error") or not isinstance(choices, list) or len(choices) != 1:
+            return None
+        choice = choices[0]
+        if choice.get("error") or choice.get("finish_reason") != "stop":
+            return None
+        content = choice["message"]["content"]
+    except (AttributeError, ValueError, KeyError, TypeError):
+        return None
+    return content if isinstance(content, str) else None
+
+
+def _recover_trailing[T: BaseModel](schema: type[T], error: ValueError) -> T | None:
+    """Восстанавливает ответ, если модель дописала мусор после корректного JSON.
+
+    Условия: ошибка pydantic ``json_invalid`` с сообщением ``trailing
+    characters`` на корне (``loc == ()``), её ``input`` совпадает с текстом
+    штатного ответа (см. ``_clean_response_content``). ``raw_decode`` лишь
+    находит границу первого JSON-значения; срез валидируется через
+    ``model_validate_json`` - по тем же правилам, что и штатный путь.
+    Иначе возвращает ``None``.
+    """
+    if not isinstance(error, ValidationError):
+        return None
+    details = error.errors()
+    if len(details) != 1:
+        return None
+    detail = details[0]
+    if detail.get("type") != "json_invalid" or detail.get("loc") != ():
+        return None
+    if "trailing characters" not in detail.get("msg", ""):
+        return None
+    content = detail.get("input")
+    if not isinstance(content, str) or content != _clean_response_content(error):
+        return None
+    start = len(content) - len(content.lstrip())
+    try:
+        _, end = json.JSONDecoder().raw_decode(content, start)
+        return schema.model_validate_json(content[start:end])
+    except ValueError:  # JSONDecodeError и ValidationError - подклассы ValueError
+        return None
 
 
 class OpenRouterClient:
@@ -236,6 +290,13 @@ class OpenRouterClient:
         except ValueError as e:
             # json_schema: SDK бросает ошибку валидации (pydantic/JSON) вместо
             # parsing_error; расход берём из HTTP-ответа, прикреплённого к ошибке
+            recovered = _recover_trailing(schema, e)
+            if recovered is not None:
+                logger.warning(
+                    "Ответ %s содержал лишние символы после JSON; хвост отброшен",
+                    schema.__name__,
+                )
+                return LLMResult(value=recovered, tokens=_http_error_tokens(e))
             raise LLMOutputError(
                 f"Не удалось разобрать ответ в {schema.__name__}: {e}",
                 tokens=_http_error_tokens(e),

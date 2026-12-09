@@ -10,6 +10,7 @@ import time
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -19,7 +20,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 from openai import ContentFilterFinishReasonError, LengthFinishReasonError
 from openai.types.chat import ChatCompletion
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, ConfigDict, Json, SecretStr
 
 from agentic_design_group.agents import llm as llm_module
 from agentic_design_group.agents.llm import (
@@ -600,7 +601,29 @@ class TestOpenRouterClientMaxTokens:
 METHODS = ["json_schema", "function_calling"]
 
 
-async def _structured_over_http(method: str, body: bytes) -> LLMResult[Answer]:
+class NestedJsonAnswer(BaseModel):
+    """Схема с вложенным Json-полем: его ошибки тоже бывают json_invalid.
+
+    Значение поля само проходит корневую схему, поэтому ошибочное
+    восстановление из него подменило бы исходный заголовок.
+    """
+
+    title: str
+    extra: Json[Any] | None = None
+
+
+class StrictAnswer(BaseModel):
+    """Строгая схема: из JSON принимает строку-дату и массив-кортеж."""
+
+    model_config = ConfigDict(strict=True)
+
+    day: date
+    pair: tuple[int, int]
+
+
+async def _structured_over_http(
+    method: str, body: bytes, schema: type[BaseModel] = Answer
+) -> LLMResult[Any]:
     """Структурированный вызов через локальный HTTP-сервер с заданным ответом."""
     with local_llm_server(body) as base_url:
         client = OpenRouterClient(
@@ -611,9 +634,19 @@ async def _structured_over_http(method: str, body: bytes) -> LLMResult[Answer]:
             )
         )
         try:
-            return await client.structured("agent", Answer, MESSAGES)
+            return await client.structured("agent", schema, MESSAGES)
         finally:
             await client.aclose()
+
+
+def _with_field(body: bytes, path: tuple[str | int, ...], value: Any) -> bytes:
+    """Копия ответа chat.completion с полем по пути (для ответов с ошибкой)."""
+    data = json.loads(body)
+    target = data
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    return json.dumps(data).encode()
 
 
 class TestStructuredOverHttp:
@@ -657,6 +690,96 @@ class TestStructuredOverHttp:
         with pytest.raises(LLMOutputError) as e:
             await _structured_over_http(method, body)
         assert not isinstance(e.value, LLMTruncatedError)
+        assert e.value.tokens == 30
+
+    @pytest.mark.parametrize("tail", ["]}", "}", ' {"text": "второй"}', "\nготово"])
+    async def test_trailing_characters_recovered(
+        self, tail: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """json_schema: мусор после корректного JSON отбрасывается."""
+        body = _completion_body(
+            _answer_message("json_schema", '{"text": "ok"}' + tail), total_tokens=30
+        )
+        with caplog.at_level(logging.WARNING, logger=llm_module.__name__):
+            result = await _structured_over_http("json_schema", body)
+        assert result.value == Answer(text="ok")
+        assert result.tokens == 30
+        assert "лишние символы" in caplog.text
+
+    async def test_trailing_characters_with_schema_mismatch_fails(self) -> None:
+        """Восстановление не обходит схему: первый объект тоже валидируется."""
+        body = _completion_body(
+            _answer_message("json_schema", '{"wrong": 1}]}'), total_tokens=30
+        )
+        with pytest.raises(LLMOutputError) as e:
+            await _structured_over_http("json_schema", body)
+        assert e.value.tokens == 30
+
+    @pytest.mark.parametrize(
+        ("path", "tail"),
+        [
+            (("error",), ""),
+            (("error",), "]}"),
+            (("choices", 0, "error"), "]}"),
+        ],
+        ids=["body_error_clean", "body_error_trailing", "choice_error_trailing"],
+    )
+    async def test_provider_error_not_recovered(
+        self, path: tuple[str | int, ...], tail: str
+    ) -> None:
+        """Ответ с полем error - сбой, даже если хвост можно отбросить."""
+        body = _with_field(
+            _completion_body(
+                _answer_message("json_schema", '{"text": "ok"}' + tail),
+                total_tokens=30,
+            ),
+            path,
+            {"message": "upstream failure"},
+        )
+        with pytest.raises(LLMOutputError):
+            await _structured_over_http("json_schema", body)
+
+    async def test_non_stop_finish_reason_not_recovered(self) -> None:
+        """Восстановление только при finish_reason=stop."""
+        body = _completion_body(
+            _answer_message("json_schema", '{"text": "ok"}]}'),
+            "tool_calls",
+            total_tokens=30,
+        )
+        with pytest.raises(LLMOutputError) as e:
+            await _structured_over_http("json_schema", body)
+        assert e.value.tokens == 30
+
+    async def test_nested_json_field_trailing_not_recovered(self) -> None:
+        """Хвост во вложенном Json-поле не подменяет корневой ответ."""
+        content = json.dumps({"title": "исходный", "extra": '{"title": "подмена"}]}'})
+        body = _completion_body(
+            _answer_message("json_schema", content), total_tokens=30
+        )
+        with pytest.raises(LLMOutputError) as e:
+            await _structured_over_http("json_schema", body, NestedJsonAnswer)
+        assert e.value.tokens == 30
+
+    @pytest.mark.parametrize("tail", ["", "]}"], ids=["clean", "trailing"])
+    async def test_recovery_uses_json_validation_rules(self, tail: str) -> None:
+        """Строгая схема: восстановленный ответ валидируется как JSON."""
+        body = _completion_body(
+            _answer_message(
+                "json_schema", '{"day": "2026-12-09", "pair": [1, 2]}' + tail
+            ),
+            total_tokens=30,
+        )
+        result = await _structured_over_http("json_schema", body, StrictAnswer)
+        assert result.value == StrictAnswer(day=date(2026, 12, 9), pair=(1, 2))
+        assert result.tokens == 30
+
+    async def test_broken_json_not_recovered(self) -> None:
+        """Невалидный JSON (не только хвост) по-прежнему даёт LLMOutputError."""
+        body = _completion_body(
+            _answer_message("json_schema", '{"text": ok}'), total_tokens=30
+        )
+        with pytest.raises(LLMOutputError) as e:
+            await _structured_over_http("json_schema", body)
         assert e.value.tokens == 30
 
     async def test_missing_tool_call_keeps_tokens(self) -> None:

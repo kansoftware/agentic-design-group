@@ -271,3 +271,13 @@ class TestPrompts:
 
     def test_synthesis_prompt_states_docgen_condition(self) -> None:
         assert "ready_for_docgen" in prompts.SYNTHESIS_PROMPT
+
+    @pytest.mark.parametrize(
+        "name",
+        ["ANALYSIS_TASK", "CRITIQUE_TASK", "SYNTHESIS_PROMPT", "DOC_GEN_PROMPT"],
+    )
+    def test_no_reasoning_output_request(self, name: str) -> None:
+        # Просьба вывести рассуждения в <think> вызывает content_filter у Claude
+        text = getattr(prompts, name)
+        assert "<think>" not in text
+        assert "рассуждени" not in text.lower()

@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 import pytest
+from pydantic import ValidationError
 
 from agentic_design_group.core import config as config_module
 from agentic_design_group.core.config import AppConfig, get_config
@@ -20,6 +21,7 @@ class TestDefaults:
         assert cfg.LLM_TEMPERATURE == 0.3
         assert cfg.LLM_DEFAULT_MAX_TOKENS == 8192
         assert cfg.LLM_FINAL_MAX_TOKENS == 16384
+        assert cfg.LLM_STRUCTURED_MAX_TOKENS == 16384
         assert cfg.LLM_STRUCTURED_METHOD == "json_schema"
         assert cfg.DEBATE_ENABLED is True
         assert cfg.MAX_ROUNDS == 5
@@ -43,6 +45,18 @@ class TestEnvOverride:
         assert cfg.MAX_ROUNDS == 7
         assert cfg.LLM_STRUCTURED_METHOD == "function_calling"
         assert cfg.OPENROUTER_API_KEY.get_secret_value() == "sk-test"
+
+    @pytest.mark.parametrize(
+        "field",
+        ["LLM_DEFAULT_MAX_TOKENS", "LLM_FINAL_MAX_TOKENS", "LLM_STRUCTURED_MAX_TOKENS"],
+    )
+    @pytest.mark.parametrize("value", ["0", "-1"])
+    def test_max_tokens_must_be_positive(
+        self, monkeypatch: pytest.MonkeyPatch, field: str, value: str
+    ) -> None:
+        monkeypatch.setenv(field, value)
+        with pytest.raises(ValidationError, match=field):
+            AppConfig(_env_file=None)  # type: ignore[call-arg]
 
     def test_debate_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("DEBATE_ENABLED", "false")

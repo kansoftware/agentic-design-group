@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from langchain_core.messages import BaseMessage
 
+from agentic_design_group.agents.llm import LLMTruncatedError
 from agentic_design_group.agents.prompts import CRITIQUE_TASK, ROLE_PROMPTS
 from agentic_design_group.core.config import AppConfig
 from agentic_design_group.core.schemas import (
@@ -403,6 +404,27 @@ class TestLimits:
         assert client.count("pm", str) == 0
         assert result["clarification_round"] == 1
         assert result["generated_docs"] == {}
+
+    async def test_failed_agent_tokens_are_counted(self) -> None:
+        client = make_client(agent=LLMTruncatedError("обрезан", tokens=70))
+        graph = build_graph(client, make_config(DEBATE_ENABLED=False))
+
+        result = await graph.ainvoke(make_state())
+
+        reports: list[AgentReport] = result["analysis_reports"]
+        assert [r.tokens for r in reports] == [70] * 4
+        assert all(r.error and "LLMTruncatedError" in r.error for r in reports)
+        assert result["total_tokens_used"] == 4 * 70
+
+    async def test_failed_synthesis_tokens_are_counted(self) -> None:
+        client = make_client(synth=LLMTruncatedError("обрезан", tokens=70))
+        graph = build_graph(client, make_config(DEBATE_ENABLED=False))
+
+        result = await graph.ainvoke(make_state())
+
+        # 4 анализа по 100 токенов + сбойный синтез на 70
+        assert result["total_tokens_used"] == 4 * 100 + 70
+        assert "Ошибка синтеза" in result["last_error"]
 
     async def test_tokens_are_summed_and_added_to_input(self) -> None:
         client = make_client(tokens_per_call=100)

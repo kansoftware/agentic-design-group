@@ -41,10 +41,18 @@ class AppConfig(BaseSettings):
     )
     LLM_TEMPERATURE: float = 0.3
     LLM_DEFAULT_MAX_TOKENS: int = Field(
-        default=8192, description="Лимит токенов для обычных запросов"
+        default=8192, gt=0, description="Лимит токенов для обычных запросов"
     )
     LLM_FINAL_MAX_TOKENS: int = Field(
-        default=16384, description="Лимит токенов для генерации финального ТЗ"
+        default=16384, gt=0, description="Лимит токенов для генерации финального ТЗ"
+    )
+    LLM_STRUCTURED_MAX_TOKENS: int = Field(
+        default=16384,
+        gt=0,
+        description=(
+            "Лимит токенов для структурированных ответов агентов и синтеза "
+            "(включая рассуждения модели)"
+        ),
     )
     LLM_STRUCTURED_METHOD: Literal["json_schema", "function_calling"] = "json_schema"
 

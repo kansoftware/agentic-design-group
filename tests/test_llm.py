@@ -13,9 +13,12 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import httpx
 import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_openai import ChatOpenAI
+from openai import ContentFilterFinishReasonError, LengthFinishReasonError
+from openai.types.chat import ChatCompletion
 from pydantic import BaseModel, SecretStr
 
 from agentic_design_group.agents import llm as llm_module
@@ -23,6 +26,7 @@ from agentic_design_group.agents.llm import (
     LLMClient,
     LLMOutputError,
     LLMResult,
+    LLMTruncatedError,
     OpenRouterClient,
     extract_tokens,
     strip_think,
@@ -144,8 +148,12 @@ class TestExtractTokens:
         assert extract_tokens(HumanMessage(content="x")) == 0
 
 
-def _completion_body() -> bytes:
-    """Минимальный ответ chat.completion в формате OpenAI."""
+def _completion_body(
+    message: dict[str, Any] | None = None,
+    finish_reason: str = "stop",
+    total_tokens: int = 2,
+) -> bytes:
+    """Ответ chat.completion в формате OpenAI (по умолчанию - текст "привет")."""
     return json.dumps(
         {
             "id": "x",
@@ -155,19 +163,40 @@ def _completion_body() -> bytes:
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": "привет"},
-                    "finish_reason": "stop",
+                    "message": message or {"role": "assistant", "content": "привет"},
+                    "finish_reason": finish_reason,
                 }
             ],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            "usage": {
+                "prompt_tokens": total_tokens - 1,
+                "completion_tokens": 1,
+                "total_tokens": total_tokens,
+            },
         }
     ).encode()
 
 
+def _answer_message(method: str, arguments: str) -> dict[str, Any]:
+    """Сообщение ассистента с JSON-ответом в форме, ожидаемой методом вывода."""
+    if method == "json_schema":
+        return {"role": "assistant", "content": arguments}
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "Answer", "arguments": arguments},
+            }
+        ],
+    }
+
+
 @contextmanager
-def local_llm_server() -> Iterator[str]:
+def local_llm_server(body: bytes | None = None) -> Iterator[str]:
     """Локальный HTTP-сервер (keep-alive), отвечающий как OpenAI; даёт base_url."""
-    body = _completion_body()
+    payload = body if body is not None else _completion_body()
 
     class Handler(BaseHTTPRequestHandler):
         # keep-alive: соединение остаётся в пуле httpx, привязанном к циклу
@@ -177,9 +206,9 @@ def local_llm_server() -> Iterator[str]:
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(payload)
 
         def log_message(self, format: str, *args: Any) -> None:
             return None
@@ -403,6 +432,60 @@ class TestOpenRouterClient:
         with pytest.raises(LLMOutputError):
             await client.structured("agent", Answer, MESSAGES)
 
+    async def test_structured_uses_structured_max_tokens(self) -> None:
+        config = make_config(LLM_STRUCTURED_MAX_TOKENS=12345)
+        client = OpenRouterClient(config)
+        requested: list[int | None] = []
+        model = FakeModel()
+
+        def fake_model(tier: str, max_tokens: int | None = None) -> FakeModel:
+            requested.append(max_tokens)
+            return model
+
+        client._model = fake_model  # type: ignore[method-assign,assignment]
+        await client.structured("agent", Answer, MESSAGES)
+        assert requested == [12345]
+
+    async def test_structured_length_limit_raises_truncated_error(self) -> None:
+        client = OpenRouterClient(make_config())
+        model = FakeModel()
+        completion = ChatCompletion.model_validate(
+            {
+                "id": "x",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "{"},
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 20,
+                    "total_tokens": 30,
+                },
+            }
+        )
+
+        async def raise_length(messages: Any) -> dict[str, Any]:
+            raise LengthFinishReasonError(completion=completion)
+
+        structured = FakeStructured(model)
+        structured.ainvoke = raise_length  # type: ignore[method-assign]
+        model.with_structured_output = (  # type: ignore[method-assign]
+            lambda schema, **kwargs: structured
+        )
+        patch_model(client, model)
+
+        with pytest.raises(LLMTruncatedError, match="лимит") as exc_info:
+            await client.structured("agent", Answer, MESSAGES)
+        assert isinstance(exc_info.value, LLMOutputError)
+        assert exc_info.value.tokens == 30
+        assert isinstance(exc_info.value.__cause__, LengthFinishReasonError)
+
     async def test_semaphore_limits_concurrency(self) -> None:
         client = OpenRouterClient(make_config(LLM_MAX_CONCURRENCY=2))
         model = FakeModel(delay=0.02)
@@ -512,3 +595,194 @@ class TestOpenRouterClientMaxTokens:
         client._model = fake_model  # type: ignore[method-assign,assignment]
         await client.text("pm", MESSAGES, max_tokens=999)
         assert seen == [("pm", 999)]
+
+
+METHODS = ["json_schema", "function_calling"]
+
+
+async def _structured_over_http(method: str, body: bytes) -> LLMResult[Answer]:
+    """Структурированный вызов через локальный HTTP-сервер с заданным ответом."""
+    with local_llm_server(body) as base_url:
+        client = OpenRouterClient(
+            make_config(
+                OPENROUTER_BASE_URL=base_url,
+                LLM_MAX_RETRIES=0,
+                LLM_STRUCTURED_METHOD=method,
+            )
+        )
+        try:
+            return await client.structured("agent", Answer, MESSAGES)
+        finally:
+            await client.aclose()
+
+
+class TestStructuredOverHttp:
+    """Сквозные проверки structured() через настоящий HTTP и SDK OpenAI."""
+
+    @pytest.mark.parametrize("method", METHODS)
+    async def test_success(self, method: str) -> None:
+        body = _completion_body(
+            _answer_message(method, '{"text": "ok"}'),
+            "tool_calls" if method == "function_calling" else "stop",
+            total_tokens=30,
+        )
+        result = await _structured_over_http(method, body)
+        assert result.value == Answer(text="ok")
+        assert result.tokens == 30
+
+    @pytest.mark.parametrize("method", METHODS)
+    @pytest.mark.parametrize(
+        "arguments",
+        ['{"text": "об', '{"text": "ok"}'],
+        ids=["invalid_json", "valid_json"],
+    )
+    async def test_length_finish_is_truncated_error(
+        self, method: str, arguments: str
+    ) -> None:
+        """finish_reason=length - всегда обрезка, даже если JSON случайно валиден."""
+        body = _completion_body(
+            _answer_message(method, arguments), "length", total_tokens=30
+        )
+        with pytest.raises(LLMTruncatedError, match="LLM_STRUCTURED_MAX_TOKENS") as e:
+            await _structured_over_http(method, body)
+        assert e.value.tokens == 30
+
+    @pytest.mark.parametrize("method", METHODS)
+    async def test_schema_mismatch_keeps_tokens(self, method: str) -> None:
+        body = _completion_body(
+            _answer_message(method, '{"wrong": 1}'),
+            "tool_calls" if method == "function_calling" else "stop",
+            total_tokens=30,
+        )
+        with pytest.raises(LLMOutputError) as e:
+            await _structured_over_http(method, body)
+        assert not isinstance(e.value, LLMTruncatedError)
+        assert e.value.tokens == 30
+
+    async def test_missing_tool_call_keeps_tokens(self) -> None:
+        """function_calling: модель ответила текстом без вызова инструмента."""
+        body = _completion_body(total_tokens=30)
+        with pytest.raises(LLMOutputError) as e:
+            await _structured_over_http("function_calling", body)
+        assert e.value.tokens == 30
+
+
+class TestStructuredEdgeCases:
+    async def test_parsing_error_without_raw_message_has_zero_tokens(self) -> None:
+        client = OpenRouterClient(make_config())
+        model = FakeModel()
+        model.structured_result = {"raw": None, "parsed": None, "parsing_error": None}
+        patch_model(client, model)
+        with pytest.raises(LLMOutputError) as e:
+            await client.structured("agent", Answer, MESSAGES)
+        assert e.value.tokens == 0
+
+    async def test_value_error_without_http_response_has_zero_tokens(self) -> None:
+        client = OpenRouterClient(make_config())
+        model = FakeModel()
+
+        async def raise_value_error(messages: Any) -> dict[str, Any]:
+            raise ValueError("битый JSON")
+
+        structured = FakeStructured(model)
+        structured.ainvoke = raise_value_error  # type: ignore[method-assign]
+        model.with_structured_output = (  # type: ignore[method-assign]
+            lambda schema, **kwargs: structured
+        )
+        patch_model(client, model)
+        with pytest.raises(LLMOutputError, match="битый JSON") as e:
+            await client.structured("agent", Answer, MESSAGES)
+        assert e.value.tokens == 0
+
+
+class TestContentFilterOverHttp:
+    """finish_reason=content_filter: ответ - ошибка, но расход учитывается."""
+
+    @pytest.mark.parametrize("method", METHODS)
+    @pytest.mark.parametrize(
+        "arguments",
+        ['{"text": "об', '{"text": "ok"}'],
+        ids=["invalid_json", "valid_json"],
+    )
+    async def test_content_filter_is_error_with_tokens(
+        self, method: str, arguments: str
+    ) -> None:
+        body = _completion_body(
+            _answer_message(method, arguments), "content_filter", total_tokens=30
+        )
+        with pytest.raises(LLMOutputError, match="фильтр") as e:
+            await _structured_over_http(method, body)
+        assert not isinstance(e.value, LLMTruncatedError)
+        assert e.value.tokens == 30
+
+
+def _http_response(total_tokens: int) -> httpx.Response:
+    """HTTP-ответ, который langchain-openai прикладывает к ошибке SDK."""
+    return httpx.Response(200, json={"usage": {"total_tokens": total_tokens}})
+
+
+def _finish_error_without_completion(
+    error_type: type[Exception], response: httpx.Response | None
+) -> Exception:
+    """Ошибка SDK без атрибута completion, как в openai<2 (1.109.1)."""
+    error = error_type.__new__(error_type)
+    Exception.__init__(error, "finish error")
+    if response is not None:
+        error.response = response  # type: ignore[attr-defined]
+    assert not hasattr(error, "completion")
+    return error
+
+
+class TestFinishErrorsWithoutCompletion:
+    """Старые версии SDK: расход берётся из HTTP-ответа, приложенного к ошибке."""
+
+    async def _raise_from_structured(self, error: Exception) -> LLMOutputError:
+        client = OpenRouterClient(make_config())
+        model = FakeModel()
+
+        async def raise_error(messages: Any) -> dict[str, Any]:
+            raise error
+
+        structured = FakeStructured(model)
+        structured.ainvoke = raise_error  # type: ignore[method-assign]
+        model.with_structured_output = (  # type: ignore[method-assign]
+            lambda schema, **kwargs: structured
+        )
+        patch_model(client, model)
+        with pytest.raises(LLMOutputError) as e:
+            await client.structured("agent", Answer, MESSAGES)
+        assert e.value.__cause__ is error
+        return e.value
+
+    async def test_content_filter_uses_http_response(self) -> None:
+        error = _finish_error_without_completion(
+            ContentFilterFinishReasonError, _http_response(30)
+        )
+        result = await self._raise_from_structured(error)
+        assert not isinstance(result, LLMTruncatedError)
+        assert "фильтр" in str(result)
+        assert result.tokens == 30
+
+    async def test_length_uses_http_response(self) -> None:
+        error = _finish_error_without_completion(
+            LengthFinishReasonError, _http_response(30)
+        )
+        result = await self._raise_from_structured(error)
+        assert isinstance(result, LLMTruncatedError)
+        assert result.tokens == 30
+
+    async def test_completion_without_usage_uses_http_response(self) -> None:
+        error = ContentFilterFinishReasonError(
+            completion=ChatCompletion.model_validate(
+                json.loads(_completion_body(finish_reason="content_filter"))
+                | {"usage": None}
+            )
+        )
+        error.response = _http_response(30)  # type: ignore[attr-defined]
+        result = await self._raise_from_structured(error)
+        assert result.tokens == 30
+
+    async def test_no_completion_and_no_response_gives_zero(self) -> None:
+        error = _finish_error_without_completion(ContentFilterFinishReasonError, None)
+        result = await self._raise_from_structured(error)
+        assert result.tokens == 0

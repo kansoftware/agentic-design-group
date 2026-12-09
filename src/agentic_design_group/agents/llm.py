@@ -10,6 +10,7 @@ from typing import Any, Literal, Protocol
 
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_openai import ChatOpenAI
+from openai import ContentFilterFinishReasonError, LengthFinishReasonError
 from pydantic import BaseModel, SecretStr
 
 from agentic_design_group.core.config import AppConfig
@@ -25,6 +26,15 @@ _THINK_RE = re.compile(r"<think>(.*?)(?:</think>|\Z)", re.DOTALL)
 
 class LLMOutputError(Exception):
     """Модель вернула ответ, который не удалось разобрать в нужную схему."""
+
+    def __init__(self, message: str, tokens: int = 0) -> None:
+        super().__init__(message)
+        # Токены, потраченные на неудачный вызов (для учёта бюджета)
+        self.tokens = tokens
+
+
+class LLMTruncatedError(LLMOutputError):
+    """Ответ обрезан по лимиту выходных токенов (finish_reason=length)."""
 
 
 @dataclass(frozen=True)
@@ -70,6 +80,39 @@ def extract_tokens(message: BaseMessage) -> int:
     if not isinstance(message, AIMessage) or message.usage_metadata is None:
         return 0
     return int(message.usage_metadata.get("total_tokens", 0))
+
+
+def _finish_reason(message: Any) -> str | None:
+    """Причина завершения генерации из метаданных ответа (если есть)."""
+    if not isinstance(message, BaseMessage):
+        return None
+    reason = message.response_metadata.get("finish_reason")
+    return reason if isinstance(reason, str) else None
+
+
+def _finish_error_tokens(error: BaseException) -> int:
+    """Расход токенов из ошибки SDK о причине завершения (length/content_filter).
+
+    ``completion`` есть не во всех версиях SDK (в openai 1.x у
+    ContentFilterFinishReasonError его нет) и может быть без ``usage``; тогда
+    расход берётся из HTTP-ответа, приложенного к ошибке.
+    """
+    completion = getattr(error, "completion", None)
+    usage = getattr(completion, "usage", None)
+    total = getattr(usage, "total_tokens", None)
+    if isinstance(total, int):
+        return total
+    return _http_error_tokens(error)
+
+
+def _http_error_tokens(error: BaseException) -> int:
+    """Расход токенов из HTTP-ответа, который langchain-openai кладёт в ошибку."""
+    response = getattr(error, "response", None)
+    try:
+        total = response.json()["usage"]["total_tokens"]  # type: ignore[union-attr]
+    except (AttributeError, ValueError, KeyError, TypeError):
+        return 0
+    return total if isinstance(total, int) else 0
 
 
 class OpenRouterClient:
@@ -164,21 +207,56 @@ class OpenRouterClient:
         schema: type[T],
         messages: Sequence[BaseMessage],
     ) -> LLMResult[T]:
-        """Вызов со структурированным выводом; ошибка разбора -> LLMOutputError."""
-        runnable = self._model(tier).with_structured_output(
+        """Вызов со структурированным выводом.
+
+        Ошибка разбора или ответ, остановленный фильтром контента ->
+        LLMOutputError; обрезка по лимиту токенов -> LLMTruncatedError. Если
+        ответ получен, ошибка содержит число потраченных токенов.
+        """
+        limit = self._config.LLM_STRUCTURED_MAX_TOKENS
+        truncated = (
+            f"Ответ {schema.__name__} обрезан: достигнут лимит {limit} "
+            "выходных токенов (увеличьте LLM_STRUCTURED_MAX_TOKENS)"
+        )
+        filtered = f"Ответ {schema.__name__} остановлен фильтром контента"
+        runnable = self._model(tier, limit).with_structured_output(
             schema,
             method=self._config.LLM_STRUCTURED_METHOD,
             include_raw=True,
         )
-        async with self._semaphore():
-            result: Any = await runnable.ainvoke(list(messages))
+        try:
+            async with self._semaphore():
+                result: Any = await runnable.ainvoke(list(messages))
+        except LengthFinishReasonError as e:
+            # json_schema: SDK бросает это до разбора, ответ доступен в ошибке
+            raise LLMTruncatedError(truncated, tokens=_finish_error_tokens(e)) from e
+        except ContentFilterFinishReasonError as e:
+            # json_schema: ответ остановлен фильтром контента провайдера
+            raise LLMOutputError(filtered, tokens=_finish_error_tokens(e)) from e
+        except ValueError as e:
+            # json_schema: SDK бросает ошибку валидации (pydantic/JSON) вместо
+            # parsing_error; расход берём из HTTP-ответа, прикреплённого к ошибке
+            raise LLMOutputError(
+                f"Не удалось разобрать ответ в {schema.__name__}: {e}",
+                tokens=_http_error_tokens(e),
+            ) from e
+        raw = result.get("raw")
+        tokens = extract_tokens(raw) if isinstance(raw, BaseMessage) else 0
+        # function_calling: обрезка видна только в метаданных raw. Проверяем до
+        # parsed: обрезанные аргументы иногда всё же проходят валидацию схемы
+        finish_reason = _finish_reason(raw)
+        if finish_reason == "length":
+            raise LLMTruncatedError(truncated, tokens=tokens)
+        if finish_reason == "content_filter":
+            raise LLMOutputError(filtered, tokens=tokens)
         parsed = result.get("parsed")
         if parsed is None:
             error = result.get("parsing_error")
             raise LLMOutputError(
-                f"Не удалось разобрать ответ в {schema.__name__}: {error}"
+                f"Не удалось разобрать ответ в {schema.__name__}: {error}",
+                tokens=tokens,
             ) from (error if isinstance(error, BaseException) else None)
-        return LLMResult(value=parsed, tokens=extract_tokens(result["raw"]))
+        return LLMResult(value=parsed, tokens=tokens)
 
     async def text(
         self,

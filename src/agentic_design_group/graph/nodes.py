@@ -14,7 +14,7 @@ from agentic_design_group.agents.context import (
     build_docgen_messages,
     build_synthesis_messages,
 )
-from agentic_design_group.agents.llm import LLMClient
+from agentic_design_group.agents.llm import LLMClient, LLMOutputError
 from agentic_design_group.core.config import AppConfig
 from agentic_design_group.core.merge import (
     append_decisions,
@@ -57,6 +57,11 @@ class Nodes:
 def _error_text(error: BaseException) -> str:
     """Непустое описание ошибки: тип исключения и сообщение."""
     return f"{type(error).__name__}: {error}"
+
+
+def _error_tokens(error: BaseException) -> int:
+    """Токены, потраченные на неудачный вызов (если ошибка их сообщает)."""
+    return error.tokens if isinstance(error, LLMOutputError) else 0
 
 
 def _select_reports(state: ProjectState, debate: bool) -> list[AgentReport]:
@@ -103,7 +108,12 @@ def _make_agent_factory(
                 logger.warning(
                     "Агент %s (%s) завершился ошибкой", role, phase, exc_info=True
                 )
-                report = AgentReport(role=role, phase=phase, error=_error_text(e))
+                report = AgentReport(
+                    role=role,
+                    phase=phase,
+                    error=_error_text(e),
+                    tokens=_error_tokens(e),
+                )
             return {f"{phase}_reports": [report], "total_tokens_used": report.tokens}
 
         return agent_node
@@ -130,7 +140,10 @@ def _make_synthesize(client: LLMClient, config: AppConfig) -> Node:
             result = await client.structured("pm", SynthesisOutput, messages)
         except Exception as e:  # noqa: BLE001 - раунд не засчитывается
             logger.warning("Синтез завершился ошибкой", exc_info=True)
-            return {"last_error": f"Ошибка синтеза: {_error_text(e)}"}
+            return {
+                "last_error": f"Ошибка синтеза: {_error_text(e)}",
+                "total_tokens_used": _error_tokens(e),
+            }
         out = result.value
         return {
             "knowledge_graph": apply_knowledge_updates(
